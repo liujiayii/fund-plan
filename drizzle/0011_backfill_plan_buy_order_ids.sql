@@ -2,7 +2,11 @@
 -- 旧导入在同一原子 batch 内交替写订单/冻结，故双方 id 升序能恢复组内次序。
 -- 必须同时匹配用户、固定下单时刻、期次、基金、确认日及原始金额；组内数量
 -- 不相等或备注不是严格模板时全部保留 NULL，留待人工核查，绝不按同额猜配。
+-- 迁移先于新 Worker 上线，旧版改单仍可能只写完差额、尚未更新订单金额。
+-- 所以预部署只处理从未改单的订单；新版周期补扫仅切换下面的策略值，且用
+-- 首笔改单备注的不可变原额作锚点，绝不直接相信 current + SUM(amend)。
 WITH
+policy AS (SELECT 0 AS allow_amended),
 raw_freezes AS (
   SELECT id, user_id, created_at, amount, note,
     substr(note, 6, 10) AS period_date,
@@ -36,16 +40,59 @@ valid_freezes AS (
     AND CAST(item_no AS INTEGER) BETWEEN 1 AND CAST(item_count AS INTEGER)
     AND CAST(item_count AS INTEGER) BETWEEN 1 AND 40
 ),
+amend_totals AS (
+  SELECT order_id, user_id, min(id) AS first_id, sum(amount) AS delta
+  FROM transactions WHERE type = 'amend'
+  GROUP BY order_id, user_id
+),
+amend_text AS (
+  SELECT a.order_id, a.user_id, t.amount,
+    substr(t.note, instr(t.note, '（' || o.fund_code || '） ') + 9) AS amounts
+  FROM amend_totals a
+  JOIN transactions t ON t.id = a.first_id
+  JOIN orders o ON o.id = a.order_id AND o.user_id = a.user_id
+  WHERE substr(t.note, 1, 6) = '改单：申购 '
+    AND instr(t.note, '（' || o.fund_code || '） ') > 6
+    AND substr(t.note, -2) = ' 元'
+),
+amend_amount_text AS (
+  SELECT *,
+    substr(amounts, 1, instr(amounts, ' 元 → ') - 1) AS original_text,
+    substr(amounts, instr(amounts, ' 元 → ') + 5,
+      length(amounts) - instr(amounts, ' 元 → ') - 6) AS changed_text
+  FROM amend_text WHERE instr(amounts, ' 元 → ') > 1
+),
+amend_amounts AS (
+  -- 去掉固定的小数点再转整数，不能用 REAL 或 *100 进行浮点金额换算。
+  SELECT *, CAST(replace(original_text, '.', '') AS INTEGER) AS original_amount,
+    CAST(replace(changed_text, '.', '') AS INTEGER) AS changed_amount
+  FROM amend_amount_text
+),
+valid_amend_origins AS (
+  SELECT order_id, user_id, original_amount FROM amend_amounts
+  WHERE original_amount BETWEEN 1 AND 1000000000
+    AND changed_amount BETWEEN 1 AND 9007199254740991
+    -- 双向规范化校验拒绝科学计数法、额外小数、前导零及混入的非数字字符。
+    AND original_text = CAST(original_amount / 100 AS TEXT) || '.'
+      || substr('00' || CAST(original_amount % 100 AS TEXT), -2)
+    AND changed_text = CAST(changed_amount / 100 AS TEXT) || '.'
+      || substr('00' || CAST(changed_amount % 100 AS TEXT), -2)
+    AND original_amount - changed_amount = amount
+),
 legacy_orders AS (
   SELECT o.id, o.user_id, o.created_at, o.place_date, o.confirm_date, o.fund_code, o.status,
-    -- 改单流水金额是差额的相反数：当前金额 + Σ改单流水 = 初始冻结金额。
-    o.amount + coalesce((
-      SELECT sum(t.amount) FROM transactions t
-      WHERE t.order_id = o.id AND t.user_id = o.user_id AND t.type = 'amend'
-    ), 0) AS original_amount
+    CASE WHEN a.first_id IS NULL THEN o.amount ELSE anchor.original_amount END AS original_amount
   FROM orders o
+  CROSS JOIN policy
+  LEFT JOIN amend_totals a ON a.order_id = o.id AND a.user_id = o.user_id
+  LEFT JOIN valid_amend_origins anchor ON anchor.order_id = o.id AND anchor.user_id = o.user_id
   WHERE o.side = 'buy' AND o.source = 'manual' AND o.amount > 0
     AND o.created_at = unixepoch(o.place_date || 'T13:30:00+08:00') * 1000
+    AND (a.first_id IS NULL OR (
+      policy.allow_amended = 1
+      -- 旧版两步窗口不满足恒等式时只等待；即使误算值碰巧等于别单原额也不换绑。
+      AND anchor.original_amount = o.amount + a.delta
+    ))
     AND NOT EXISTS (
       SELECT 1 FROM transactions t
       WHERE t.order_id = o.id AND t.user_id = o.user_id AND t.type = 'buy' AND t.amount < 0

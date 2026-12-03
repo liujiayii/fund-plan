@@ -55,7 +55,9 @@ jobs:
         env:
           npm_config_registry: https://registry.npmjs.org/
 
-      # 幂等操作：只应用 drizzle/ 里尚未执行过的迁移；没有新迁移则跳过
+      # 幂等操作：只应用 drizzle/ 里尚未执行过的迁移；没有新迁移则跳过。
+      # 0011 只预回填从未改单的旧单；上线后的周期补扫处理有安全锚点的改单与晚完成旧请求，
+      # 不依赖构建/部署期间停写，也不在旧版仍运行时猜测处于两步窗口的原始金额。
       # 不想自动迁移的话删掉这一步，改在本地手动跑 pnpm db:migrate:prod
       - name: 应用 D1 迁移
         run: pnpm exec wrangler d1 migrations apply fund-plan-db --remote

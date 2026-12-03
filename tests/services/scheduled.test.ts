@@ -98,7 +98,8 @@ describe("Cron 独立调度", () => {
     tasks.settlePendingOrders.mockResolvedValue({ confirmed: 1, skipped: 0, failed: 0, errors: 1, deferred: 0, remaining: 1, queries: 12 });
 
     await expect(runScheduled({ cron: "5-59/10 0-15 * * *", scheduledTime: NOW.getTime() }, env, tasks)).rejects.toThrow("技术异常");
-    expect(tasks.purgeExpiredSessions).not.toHaveBeenCalled();
+    expect(tasks.purgeExpiredSessions).toHaveBeenCalledOnce();
+    expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("\"queries\":13,\"sessionsPurged\":true"));
     expect(logSpy).toHaveBeenCalledWith(expect.stringContaining("\"errors\":1"));
     expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("\"event\":\"cron.error\""));
   });
@@ -158,6 +159,7 @@ describe("Cron 独立调度", () => {
 
     const summary = logSpy.mock.calls.map(call => JSON.parse(String(call[0])) as Record<string, unknown>)
       .find(entry => entry.event === "cron.settle");
-    expect(summary).toMatchObject({ confirmed: 0, skipped: 0, failed: 0, errors: 0, deferred: 0, remaining: 0, queries: 2, sessionsPurged: true });
+    // 空库也要经过旧冻结关联补扫、待撮合统计与会话清理，各占一次真实 D1 调用。
+    expect(summary).toMatchObject({ confirmed: 0, skipped: 0, failed: 0, errors: 0, deferred: 0, remaining: 0, queries: 3, sessionsPurged: true });
   });
 });

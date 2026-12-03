@@ -1,5 +1,5 @@
 import { env } from "cloudflare:test";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { getDb } from "~/db/client";
 import { account, fund, orders, transactions, user } from "~/db/schema";
@@ -133,7 +133,7 @@ describe("placePlanBuys", () => {
     expect(r.placed).toBe(3);
     expect(r.totalCents).toBe(total);
 
-    const os = await db.select().from(orders);
+    const os = await db.select().from(orders).orderBy(asc(orders.id));
     expect(os).toHaveLength(3);
     // 期次用原文日期，不是「今天」
     expect(os.every(o => o.placeDate === "2026-10-20")).toBe(true);
@@ -146,7 +146,7 @@ describe("placePlanBuys", () => {
     }))!.cash;
     expect(before - after).toBe(total);
 
-    const txs = await db.select().from(transactions).where(eq(transactions.type, "buy"));
+    const txs = await db.select().from(transactions).where(eq(transactions.type, "buy")).orderBy(asc(transactions.id));
     expect(txs).toHaveLength(3);
     expect(txs.map(t => t.amount).reduce((s, v) => s + v, 0)).toBe(-total);
     // 同批每条冻结关联自己的订单，撮合和退款才能核对净冻结金额。

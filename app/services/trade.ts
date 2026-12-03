@@ -1,10 +1,12 @@
+import type { SQL } from "drizzle-orm";
 import type { Db } from "~/db/client";
 import { and, eq, ne, sql } from "drizzle-orm";
+import { SQLiteSyncDialect } from "drizzle-orm/sqlite-core";
 import { account, fund, holding, orders } from "~/db/schema";
 import { centsToYuan, sharesToDisplay } from "~/domain/money";
 import { planAmendBuy, planAmendSell, planCancel } from "~/domain/order-lifecycle";
 import { resolveConfirmDate, toBeijing } from "~/domain/trading-calendar";
-import { commitCashMove } from "./cash";
+import { cashDelta, cashNow, commitCashMove } from "./cash";
 
 /**
  * 下单服务。
@@ -230,7 +232,7 @@ async function getOwnOrder(db: Db, userId: number, orderId: number) {
  *   1. 带 pending 守卫的状态翻转 + returning——翻转成功即独占该订单的
  *      后续处置权（撮合 cron、重复请求都赢不了这道 UPDATE）
  *   2. 赢了才动钱：退款与冲正流水同 batch 原子提交
- * 撮合侧同款守卫（settle.ts 先翻转再写份额），两侧互斥，
+ * 撮合侧把状态仲裁与资产写入放在同一原子批次，两侧状态守卫互斥，
  * 不会出现「已确认还退钱」或「已撤销还记份额」。
  */
 export async function cancelOrder(
@@ -296,9 +298,9 @@ export async function cancelOrder(
  *  - 赎回单改份额：不动钱；可改上限 = 持有 − 其他挂单占用（本单原份额
  *    不占自己的额度——改单是替换，不是追加）
  *
- * 与撤单同款两段式：第一段带乐观锁（amount/shares 必须还是读到的旧值）
- * 的翻转 + returning，赢了才在第二段动钱。被撮合或并发改单抢先时
- * 第一段 0 行，直接报错，资金分文不动。
+ * 买单用单一原子批次同时更新金额、现金和差额流水；赎回单只更新份额。
+ * 两者均要求 amount/shares 仍是读到的旧值，被撮合或并发改单抢先时
+ * 守卫零行，所有副作用一起让路。
  */
 export async function amendOrder(
   db: Db,
@@ -323,75 +325,33 @@ export async function amendOrder(
 
     const oldAmount = o.amount!;
     const newAmount = change.amountCents;
-    // 差额即 planAmendBuy 返回的 deltaCents：正 = 加仓要补钱，负 = 减仓可退款
-
-    // 第一段：先动钱（原子现金动作：相对量 + 现金充足守卫 + 订单守卫 +
-    // 差额流水，单事务不可交错）。
-    // 顺序刻意为「先钱后单」：先动钱的失败 = 零副作用直接报错；若沿用旧的
-    // 「先翻转金额再动钱」，动钱一旦失败就要回滚订单金额，回滚再失败还得
-    // 资金冲正，三态处理得不偿失。
-    // 2026-10-14 事故同款风险点：原实现按 JS 预计算的绝对值无条件写回，
-    // 并发下会覆盖别的资金变动（或被覆盖）。
-    if (deltaCents !== 0) {
-      const moved = await commitCashMove(
-        db,
-        userId,
-        -deltaCents,
-        {
-          // 加仓补钱不透支；减仓退款无透支风险，不加守卫
-          ...(deltaCents > 0 ? { minBalance: 0 } : {}),
-          requirePendingOrder: { orderId, amount: oldAmount },
-        },
-        {
-          type: "amend",
-          amount: -deltaCents, // 出账为负（加仓负、减仓正）
-          orderId,
-          note: `改单：申购 ${f?.name ?? o.fundCode}（${o.fundCode}） ${centsToYuan(oldAmount)} 元 → ${centsToYuan(newAmount)} 元`,
-          createdAt: now.getTime(),
-        },
-      );
-      if (!moved.ok) {
-        throw new Error("现金不足或订单已被修改/撮合，请刷新后重试");
-      }
-    }
-
-    // 第二段：翻转订单金额（乐观锁，与原实现同款守卫）
-    const flipped = await db
-      .update(orders)
-      .set({ amount: newAmount })
-      .where(
-        and(
-          eq(orders.id, orderId),
-          eq(orders.userId, userId),
-          eq(orders.status, "pending"),
-          eq(orders.amount, oldAmount),
-        ),
-      )
-      .returning({ id: orders.id });
-    if (flipped.length === 0) {
-      // 订单被撮合/并发改单抢先：立即原路冲正（入账 + 冲正流水同批原子）。
-      // 冲正流水与第一段差额流水的金额互为相反数，Σ流水净变化归零，
-      // 对账恒等式保持（CodeRabbit PR#110 评审指正：只插冲正流水会破账）
-      if (deltaCents !== 0) {
-        const revert = await commitCashMove(
-          db,
-          userId,
-          deltaCents,
-          {},
-          {
-            type: "amend",
-            amount: deltaCents, // 原路退回：加仓退回补款、减仓收回退款
-            orderId,
-            note: `改单冲突冲正：订单 ${orderId} 竞态失败，差额原路退回`,
-            createdAt: now.getTime(),
-          },
-        );
-        if (!revert.ok) {
-          // 理论不可达（入账无守卫恒命中）；万一发生必须大声报警人工补账
-          console.error(`[amend] 订单 ${orderId} 冲正未生效（资金仍差 ${deltaCents} 分），需立即人工核查`);
-        }
-      }
-      throw new Error("订单已被撮合确认或已被修改，请刷新后重试");
+    // 订单金额、差额现金与流水在同一 D1 batch 内提交；任何语句失败都整体回滚。
+    // 先以旧金额和净冻结金额仲裁，再用 changes() 将判赢结果传给紧随的两条写入。
+    // 同事务内没有其他请求可插队，因此不用跨批冲正，也没有重试重复扣差额的窗口。
+    const d1 = db.$client;
+    const dialect = new SQLiteSyncDialect();
+    const prepare = (query: SQL) => {
+      const compiled = dialect.sqlToQuery(query);
+      return d1.prepare(compiled.sql).bind(...compiled.params);
+    };
+    const result = await d1.batch([
+      d1.prepare(`UPDATE orders SET amount = ?
+        WHERE id = ? AND user_id = ? AND status = 'pending' AND amount = ?
+        AND EXISTS (SELECT 1 FROM account WHERE user_id = ? AND cash + ? >= 0)
+        AND EXISTS (SELECT 1 FROM transactions WHERE order_id = orders.id
+          AND user_id = orders.user_id AND type = 'buy' AND amount < 0)
+        AND (SELECT -coalesce(sum(amount), 0) FROM transactions
+          WHERE order_id = orders.id AND user_id = orders.user_id AND type IN ('buy', 'amend')) = orders.amount`)
+        .bind(newAmount, orderId, userId, oldAmount, userId, -deltaCents),
+      prepare(sql`UPDATE account SET cash = ${cashDelta(-deltaCents)}
+        WHERE user_id = ${userId} AND changes() = 1`),
+      prepare(sql`INSERT INTO transactions (user_id, type, amount, balance, order_id, note, created_at)
+        SELECT ${userId}, 'amend', ${-deltaCents}, ${cashNow(userId)}, ${orderId},
+          ${`改单：申购 ${f?.name ?? o.fundCode}（${o.fundCode}） ${centsToYuan(oldAmount)} 元 → ${centsToYuan(newAmount)} 元`},
+          ${now.getTime()} WHERE changes() = 1`),
+    ]);
+    if (result[0].meta.changes !== 1) {
+      throw new Error("现金不足、冻结记录异常或订单已被修改/撮合，请刷新后重试");
     }
     return;
   }

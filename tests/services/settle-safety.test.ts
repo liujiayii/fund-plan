@@ -1,6 +1,6 @@
 import type { Db } from "~/db/client";
 import { env } from "cloudflare:test";
-import { eq } from "drizzle-orm";
+import { asc, eq } from "drizzle-orm";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { getDb } from "~/db/client";
 import { account, cronState, fund, fundNav, holding, orders, shareLot, transactions, user } from "~/db/schema";
@@ -96,6 +96,18 @@ async function seedHolding(db: Db) {
     db.insert(holding).values({ userId, fundCode: "000001", totalShares: 10_000_000, totalCost: 100_000 }),
     db.insert(shareLot).values({ userId, fundCode: "000001", shares: 10_000_000, cost: 100_000, confirmDate: "2026-11-01" }),
   ]);
+}
+
+/** 连订单 token、批次成本、版本号和每笔余额一起比较，不能只数批次数量。 */
+async function settlementSnapshot(db: Db) {
+  const [orderRows, lots, holdings, accounts, ledger] = await db.batch([
+    db.select().from(orders).orderBy(asc(orders.id)),
+    db.select().from(shareLot).orderBy(asc(shareLot.id)),
+    db.select().from(holding).orderBy(asc(holding.userId), asc(holding.fundCode)),
+    db.select().from(account).orderBy(asc(account.userId)),
+    db.select().from(transactions).orderBy(asc(transactions.id)),
+  ]);
+  return { orderRows, lots, holdings, accounts, ledger };
 }
 
 beforeEach(async () => {
@@ -208,6 +220,84 @@ describe("撮合的事务与恢复", () => {
     expect(tx.filter(t => t.type === "sell")).toHaveLength(2);
   });
 
+  it.each(["缺净值", "轮转游标"])("旧卖单因%s延后时，同持仓晚卖单不能抢走旧批次", async (reason) => {
+    const db = getDb(env.DB);
+    await seedHolding(db);
+    const first = await sell(db, 10_000_000);
+    await db.update(orders).set({ confirmDate: "2026-12-01" }).where(eq(orders.id, first.id));
+    const laterBuy = await buy(db);
+    await db.update(orders).set({ confirmDate: "2026-12-02" }).where(eq(orders.id, laterBuy.id));
+    const laterSell = await sell(db, 1_000_000);
+    await db.insert(fundNav).values({ fundCode: "000001", navDate: "2026-12-02", unitNav: 10_000 });
+    if (reason === "轮转游标") {
+      await db.insert(fundNav).values({ fundCode: "000001", navDate: "2026-12-01", unitNav: 10_000 });
+      await db.insert(cronState).values({ job: "settle", cursor: `2026-12-01:${first.id}` });
+    }
+
+    // 买单仍可成交；晚卖单须等待同持仓更早卖单，不能按游标抢跑。
+    const firstRound = await settlePendingOrders(db, env, NOW, { maxOrders: 2 });
+    expect(firstRound.confirmed).toBe(1);
+    expect((await db.query.orders.findFirst({ where: eq(orders.id, laterSell.id) }))!.status).toBe("pending");
+    expect((await db.select().from(shareLot)).find(lot => lot.confirmDate === "2026-11-01")!.shares).toBe(10_000_000);
+
+    if (reason === "缺净值")
+      await db.insert(fundNav).values({ fundCode: "000001", navDate: "2026-12-01", unitNav: 10_000 });
+    const secondRound = await settlePendingOrders(db, env, NOW);
+    expect(secondRound.confirmed).toBe(2);
+    const settled = await db.select().from(orders);
+    expect(settled.find(order => order.id === first.id)!.fee).toBe(500);
+    expect(settled.find(order => order.id === laterSell.id)!.fee).toBe(150);
+    expect(settled.every(order => order.status === "confirmed")).toBe(true);
+    expect(await db.select().from(shareLot)).toHaveLength(0);
+    expect((await db.select().from(holding))[0]).toMatchObject({ totalShares: 0, totalCost: 0 });
+    const ledger = await db.select().from(transactions);
+    expect((await db.select().from(account))[0].cash).toBe(ledger.reduce((sum, tx) => sum + tx.amount, 0));
+  });
+
+  it("旧卖单缺少确认日内的批次时保持 pending，不能赎回未来批次", async () => {
+    const db = getDb(env.DB);
+    await seedHolding(db);
+    await db.update(shareLot).set({ confirmDate: "2026-12-03" });
+    const row = await sell(db);
+    await db.update(orders).set({ confirmDate: "2026-12-02" }).where(eq(orders.id, row.id));
+    await db.insert(fundNav).values({ fundCode: "000001", navDate: "2026-12-02", unitNav: 10_000 });
+    const before = await settlementSnapshot(db);
+    const result = await settlePendingOrders(db, env, NOW);
+    expect(result.confirmed).toBe(0);
+    expect(result.failed).toBe(0);
+    expect(result.errors).toBe(1);
+    expect(await settlementSnapshot(db)).toEqual(before);
+  });
+
+  it("另一轮已成交的未尝试订单不计入本轮 deferred", async () => {
+    const db = getDb(env.DB);
+    await buy(db);
+    const other = await buy(db);
+    let raced = false;
+    const concurrentDb = getDb(new Proxy(env.DB, {
+      get(target, key) {
+        if (key === "batch") {
+          return async (statements: D1PreparedStatement[]) => {
+            const result = await target.batch(statements);
+            if (!raced && statements.length >= 3) {
+              raced = true;
+              await settleBuyOrder(db, other, 10_000, NOW);
+            }
+            return result;
+          };
+        }
+        const value: unknown = Reflect.get(target, key);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }));
+    const result = await settlePendingOrders(concurrentDb, env, NOW, { maxOrders: 1 });
+    expect(raced).toBe(true);
+    expect(result.confirmed).toBe(1);
+    expect(result.remaining).toBe(0);
+    expect(result.deferred).toBe(0);
+    expect((await db.select().from(orders)).every(order => order.status === "confirmed")).toBe(true);
+  });
+
   it("小轮限额只处理一部分，有净值的后续订单不会被缺净值订单堵住", async () => {
     const db = getDb(env.DB);
     for (let i = 0; i < 8; i++) {
@@ -260,6 +350,18 @@ describe("撮合的事务与恢复", () => {
     expect((await db.select().from(orders)).every(order => order.status === "confirmed")).toBe(true);
   });
 
+  it("补扫冻结与预加载批次也计入预算，最小 8 次调用仍能撮合卖单", async () => {
+    const db = getDb(env.DB);
+    await seedHolding(db);
+    await sell(db);
+    const metered = limitedDb(8);
+    const result = await settlePendingOrders(metered.db, env, NOW, { maxQueries: 8 });
+    expect(result.confirmed).toBe(1);
+    expect(result.errors).toBe(0);
+    expect(result.queries).toBe(metered.calls());
+    expect(metered.calls()).toBeLessThanOrEqual(8);
+  });
+
   it("赎回跨过 120 个批次仍是一次原子提交，末尾失败能全部回滚", async () => {
     const db = getDb(env.DB);
     await db.insert(holding).values({ userId, fundCode: "000001", totalShares: 12_000_000, totalCost: 120_000 });
@@ -267,11 +369,10 @@ describe("撮合的事务与恢复", () => {
       await db.insert(shareLot).values({ userId, fundCode: "000001", shares: 100_000, cost: 1_000, confirmDate: "2026-11-01" });
     }
     const row = await sell(db, 12_000_000);
+    const before = await settlementSnapshot(db);
     await abortWrite("transactions");
     await expect(settleSellOrder(db, row, 10_000, NOW)).rejects.toThrow();
-    expect((await db.select().from(orders))[0].status).toBe("pending");
-    expect(await db.select().from(shareLot)).toHaveLength(120);
-    expect((await db.select().from(holding))[0].totalShares).toBe(12_000_000);
+    expect(await settlementSnapshot(db)).toEqual(before);
     await env.DB.exec("DROP TRIGGER reject_settlement");
     expect(await settleSellOrder(db, row, 10_000, NOW)).toBe(true);
     expect(await db.select().from(shareLot)).toHaveLength(0);

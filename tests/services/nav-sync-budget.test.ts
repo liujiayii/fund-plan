@@ -147,7 +147,8 @@ describe("syncNav 查询预算与续跑", () => {
     const { db: measured, metrics } = limitedDb(40);
     const empty = await syncNav(measured, env);
     expect(empty.queries).toBe(metrics().calls);
-    expect((await db.query.cronState.findFirst({ where: eq(cronState.job, "nav") }))?.cursor).toBe("");
+    const checkpoint = (await db.query.cronState.findFirst({ where: eq(cronState.job, "nav") }))?.cursor;
+    expect(JSON.parse(checkpoint!)).toMatchObject({ scope: "*", remaining: [] });
     await db.insert(holding).values({ userId: person.id, fundCode: CODES[2] });
     await syncNav(db, env, undefined, undefined, { maxQueries: 3, now: NOW });
     expect(fetched).toEqual([CODES[0], CODES[2]]);
@@ -164,6 +165,17 @@ describe("syncNav 查询预算与续跑", () => {
     for (let i = 0; i < 3; i++)
       await syncNav(getDb(env.DB), env, codes, 40, { now: NOW });
     expect(fetched).toEqual(codes);
+  });
+
+  it("接近墙钟预算时预留在途拉取与原子提交余量，不再发起下一只基金", async () => {
+    let clock = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
+    const fetched = stubNav([], () => {
+      clock += 226_000;
+    });
+    const result = await syncNav(getDb(env.DB), env, CODES.slice(0, 2), 240_000, { now: NOW });
+    expect(fetched).toEqual([CODES[0]]);
+    expect(result).toMatchObject({ synced: 30, deferred: 1 });
   });
 
   it("拉空基金也推进游标，下一完整轮仍会重试", async () => {
@@ -185,6 +197,47 @@ describe("syncNav 查询预算与续跑", () => {
     expect((await syncNav(db, env, [CODES[0]])).synced).toBe(30);
   });
 
+  it.each([1, 2])("并发同步 %i 只基金时，迟到旧响应不能覆写已提交净值或回退游标", async (fundCount) => {
+    let releaseOldResponse!: () => void;
+    let notifyOldRequest!: () => void;
+    const oldRequestStarted = new Promise<void>((resolve) => {
+      notifyOldRequest = resolve;
+    });
+    const oldResponseReady = new Promise<void>((resolve) => {
+      releaseOldResponse = resolve;
+    });
+    let requests = 0;
+    vi.stubGlobal("fetch", vi.fn(async () => {
+      const isOld = requests++ === 0;
+      if (isOld) {
+        notifyOldRequest();
+        await oldResponseReady;
+      }
+      return new Response(JSON.stringify({
+        TotalCount: 1,
+        Data: { LSJZList: [{ ...navResponse(1)[0], DWJZ: isOld ? "1.2500" : "2.5000" }] },
+      }));
+    }));
+    const db = getDb(env.DB);
+    const codes = CODES.slice(0, fundCount);
+    const oldRound = syncNav(db, env, codes, undefined, { maxQueries: 3, now: NOW });
+    await oldRequestStarted;
+    const newer = await syncNav(db, env, codes, undefined, { maxQueries: 3, now: NOW });
+    const newCursor = (await db.query.cronState.findFirst({ where: eq(cronState.job, "nav") }))?.cursor;
+    releaseOldResponse();
+    const stale = await oldRound;
+
+    expect(newer.synced).toBe(1);
+    expect((await db.query.fundNav.findFirst({ where: eq(fundNav.fundCode, CODES[0]) }))?.unitNav).toBe(25000);
+    expect((await db.query.cronState.findFirst({ where: eq(cronState.job, "nav") }))?.cursor).toBe(newCursor);
+    // 争用输家只知道自己的批次未提交，不能把旧清单当作全站剩余量。
+    expect(stale).toMatchObject({ synced: 0, deferred: null, contended: true, queries: 3 });
+    if (fundCount === 2) {
+      const continuation = await syncNav(db, env, codes, undefined, { maxQueries: 3, now: NOW });
+      expect(continuation).toMatchObject({ synced: 1, deferred: 0, contended: false });
+    }
+  });
+
   it("旧 pending 确认日超过最近 30 行时，定向按日期补齐净值", async () => {
     const db = getDb(env.DB);
     const [person] = await db.insert(user).values({ username: "nav-test", passwordHash: "x", salt: "x", createdAt: 0 }).returning();
@@ -199,6 +252,12 @@ describe("syncNav 查询预算与续跑", () => {
     });
     stubNav();
     await syncNav(db, env, undefined, undefined, { now: NOW });
+    const datedRequests = vi.mocked(fetch).mock.calls.map(([input]) => new URL(String(input))).filter(url => url.searchParams.has("startDate"));
+    expect(datedRequests.length).toBeGreaterThan(0);
+    for (const url of datedRequests) {
+      expect(url.searchParams.get("startDate")).toBe("2026-07-01");
+      expect(url.searchParams.get("endDate")).toBe("2026-07-01");
+    }
     const oldNav = await db.query.fundNav.findFirst({ where: eq(fundNav.navDate, "2026-07-01") });
     expect(oldNav?.unitNav).toBe(12500);
   });

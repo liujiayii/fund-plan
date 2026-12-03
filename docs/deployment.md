@@ -51,6 +51,13 @@ pnpm db:migrate:prod
 
 这会按 `drizzle/` 中的迁移在 D1 建表并补齐列。Cron 续跑依赖 `cron_state`、订单 `settle_token` 与持仓 `settle_version`，本次升级必须先迁移再部署。
 
+`0011` 在旧版 Worker 仍运行时仅补关联从未改单的旧导入订单；它不依赖「当前金额 + 改单流水」
+猜原额，因此迁移后构建或部署失败也不会在旧版两步改单窗口把冻结换绑。
+新版每轮撮合前再执行一次严格补扫，与迁移共用 SQL，仅开放带安全原额锚点的改单记录：
+首笔真实改单备注的固定两位金额文本必须精确还原为整数分，并同时符合首笔差额与完整流水恒等式。
+旧请求若在迁移之后才完成导入或改单，会由后续轮次补齐；无需停写、固定等待排空或额外远程修复命令。
+无法证明归属、备注不规范或仍处于旧版改单中间态的记录保持原样，绝不按同额猜配。
+
 ## 5. 部署
 
 ```bash
@@ -73,9 +80,11 @@ Cloudflare Dashboard → Workers & Pages → 你的 Worker → Settings → Trig
 | `5-59/10 0-15 * * *` | 08:05～23:55，每 10 分钟 | 独立撮合，与同步错峰；次晨继续补晚发净值 |
 
 本项目使用三条表达式，一天共 **193 次触发**（96 + 96 + 1），
-不是每天三次。净值同步与撮合分属不同 invocation，各有 40 次实际 D1 调用与 4 分钟预算；
+不是每天三次。净值同步与撮合分属不同 invocation，各有 40 次实际 D1 调用与 4 分钟停止发起阈值（预留在途拉取和原子提交余量，已启动的事务完整结束）；
 QDII 等净值迟发时保留 pending，下一轮及次晨继续重试。Cron 配置传播可能需要时间，
 部署后检查新表达式及 `cron.nav` / `cron.settle` JSON 日志，不能只看旧的 20:30 日志。
+迁移成功只代表结构及保守预回填已完成；旧导入的完整关联恢复要观察新版自然撮合轮次，
+并结合 pending 分类、现金账及份额批次对账确认，不能把仍有空关联历史流水直接判为部署失败。
 
 ### 注册管理员账号
 
@@ -144,8 +153,8 @@ Cron trigger 免费档当前为每账户 5 条，额度按账户而非单个 Wor
 游标存 D1，不占 KV 写次数。首次回填、上游净值修正、订单成交及索引维护都应另外计入，
 不能据「113 条新净值」宣称总写入也只有 113 行。部署后在 D1 Metrics 检查 `rows_read/rows_written` 的实际峰值。
 
-`cron.nav` 日志给出 `synced/funds/attempted/empty/deferred/queries`，`cron.settle` 给出
-`confirmed/skipped/failed/errors/deferred/remaining/queries`；预算用完留下的 `deferred` 是正常续跑。
+`cron.nav` 日志给出 `synced/funds/attempted/empty/deferred/contended/queries`，`cron.settle` 给出
+`confirmed/skipped/failed/errors/deferred/remaining/queries`；预算用完留下的 `deferred` 是正常续跑。净值游标争用时 `contended=true`、`deferred=null` 表示余量未知，不能按零积压解读。
 `errors > 0`、任务直接抛错、净值实际尝试后全部拉空均使该 invocation 失败；空清单正常返回。
 不能把技术故障与业务 `failed`、缺净值 `skipped` 混为一谈。
 只读积压、现金与份额对账 SQL，以及历史中间态的安全恢复步骤见 [development.md](development.md#cron-查询预算积压与原子性排查)。

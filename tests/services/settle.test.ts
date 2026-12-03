@@ -517,6 +517,6 @@ describe("settlePendingOrders 混合场景", () => {
   it("没有待确认订单时返回全零，不报错", async () => {
     const db = getDb(env.DB);
     const r = await settlePendingOrders(db, env, new Date("2026-08-24T12:30:00Z"));
-    expect(r).toEqual({ confirmed: 0, skipped: 0, failed: 0, errors: 0, deferred: 0, remaining: 0, queries: 1 });
+    expect(r).toEqual({ confirmed: 0, skipped: 0, failed: 0, errors: 0, deferred: 0, remaining: 0, queries: 2 });
   });
 });

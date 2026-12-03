@@ -9,7 +9,7 @@ const CRON_DCA_SCAN = "0 2 * * *";
 const CRON_NAV = "*/10 0-15 * * *";
 const CRON_SETTLE = "5-59/10 0-15 * * *";
 const MAX_QUERIES = 40;
-// 单轮最多四分钟，给相隔五分钟的任务留出余量；积压由后续轮次继续消化。
+// 四分钟是停止发起新任务的阈值；服务另留在途余量，已发起的原子批次允许完成。
 const ROUND_BUDGET_MS = 4 * 60 * 1000;
 
 interface ScheduledTasks {
@@ -65,16 +65,16 @@ export async function runScheduled(
       let queries = result.queries;
       let sessionsPurged = false;
       try {
-        // 服务允许继续处理同轮其他订单，但技术故障不能被最终汇总伪装成成功。
-        if (result.errors > 0)
-          throw new Error(`撮合出现 ${result.errors} 笔技术异常，未完成订单留待下轮重试`);
-
         // 清会话也占一次真实 D1 调用；达到任一预算时，把余量留给下轮钱路。
         if (queries < MAX_QUERIES && Date.now() - startedAt < ROUND_BUDGET_MS) {
           queries++;
           await tasks.purgeExpiredSessions(db);
           sessionsPurged = true;
         }
+
+        // 预算尚有余量时先清理会话，避免单笔持续技术故障饿死日常清理。
+        if (result.errors > 0)
+          throw new Error(`撮合出现 ${result.errors} 笔技术异常，未完成订单留待下轮重试`);
       }
       finally {
         // 即使清理失败，也保留已完成撮合与整次 invocation 实际调用次数。

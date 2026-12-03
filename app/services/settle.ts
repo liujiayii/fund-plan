@@ -8,6 +8,7 @@ import { calcPurchase } from "~/domain/purchase";
 import { calcRedeem, DEFAULT_REDEEM_TIERS } from "~/domain/redeem";
 import { toBeijing } from "~/domain/trading-calendar";
 import { cashDelta, cashNow } from "./cash";
+import { backfillLegacyPlanFreezes } from "./plan-import-backfill";
 
 // 保留旧导出入口，现有消费方不必跟随同步职责拆分一起迁移。
 export { NAV_SYNC_BUDGET_MS, syncNav } from "./nav-sync";
@@ -15,6 +16,7 @@ export type { SyncNavResult } from "./nav-sync";
 
 /** 每轮留出余量给调度层；D1 batch 按一次调用计算额度，不能靠 try/catch 重置。 */
 export const SETTLE_MAX_QUERIES = 40;
+/** 到点停止发起下一笔撮合；已发出的原子 batch 必须完整提交或回滚。 */
 export const SETTLE_BUDGET_MS = 4 * 60 * 1000;
 
 export interface SettleResult {
@@ -111,6 +113,9 @@ export async function settlePendingOrders(
   const today = toBeijing(now).format("YYYY-MM-DD");
   const due = and(eq(orders.status, "pending"), lte(orders.confirmDate, today));
   const navMatch = and(eq(orders.fundCode, fundNav.fundCode), eq(orders.confirmDate, fundNav.navDate));
+  // 覆盖迁移后旧 Worker 在途写入的漏网冻结；只补可证明关联，计入本轮 D1 预算。
+  budget.take();
+  await backfillLegacyPlanFreezes(db);
   budget.take();
   const [counts] = await db.select({
     total: sql<number>`count(*)`,
@@ -147,14 +152,14 @@ export async function settlePendingOrders(
     .limit(maxOrders);
   const positions = await loadPositions(db, page.map(row => row.order), budget);
   let cursor = state?.cursor ?? "";
-  let attempted = 0;
+  const attemptedIds: number[] = [];
   for (const row of page) {
-    // 每单最多一次成交 batch + 一次业务失败退款 batch，另留一次写游标/重新计数。
-    if (budget.used + 3 > budget.limit || Date.now() - startedAt >= (options.budgetMs ?? SETTLE_BUDGET_MS))
+    // 非法参数在发起成交前抛出，所以每单只会成交或失败退款一次 batch，另留一次收尾。
+    if (budget.used + 2 > budget.limit || Date.now() - startedAt >= (options.budgetMs ?? SETTLE_BUDGET_MS))
       break;
     const order = row.order;
     cursor = `${order.confirmDate}:${order.id}`;
-    attempted++;
+    attemptedIds.push(order.id);
     const context: SettlementContext = {
       fund: row.fund,
       position: positions.get(positionKey(order.userId, order.fundCode)),
@@ -193,10 +198,16 @@ export async function settlePendingOrders(
   budget.take();
   const [, remaining] = await db.batch([
     db.insert(cronState).values({ job: "settle", cursor }).onConflictDoUpdate({ target: cronState.job, set: { cursor }, where: eq(cronState.cursor, state?.cursor ?? "") }),
-    db.select({ total: sql<number>`count(*)` }).from(orders).where(due),
+    db.select({
+      total: sql<number>`count(*)`,
+      // 用真实身份排除本轮已尝试委托；其他轮成交/撤单后不能继续报成 deferred。
+      // ID 集合只占一个 JSON 参数，满页 100 单时也不会碰 D1 的参数上限。
+      deferred: sql<number>`coalesce(sum(CASE WHEN ${fundNav.navDate} IS NOT NULL
+        AND ${orders.id} NOT IN (SELECT value FROM json_each(${JSON.stringify(attemptedIds)})) THEN 1 ELSE 0 END), 0)`,
+    }).from(orders).leftJoin(fundNav, navMatch).where(due),
   ]);
   result.remaining = remaining[0].total;
-  result.deferred = Math.max(0, counts.ready - attempted);
+  result.deferred = remaining[0].deferred;
   result.queries = budget.used;
   return result;
 }
@@ -226,7 +237,7 @@ function guardedCashSql(d1: D1Database, query: SQL, orderId: number, token: stri
   const compiled = new SQLiteSyncDialect().sqlToQuery(query);
   return tokenGuard(d1, compiled.sql, compiled.params, orderId, token);
 }
-// 改单是先调现金再调委托；核对净冻结金额可避免在它的两步窗口按旧金额成交。
+// 同时核对原始冻结与净冻结，只有金额和账本一致的委托版本才能成交。
 const FROZEN = `(SELECT -coalesce(sum(amount), 0) FROM transactions
   WHERE order_id = orders.id AND user_id = orders.user_id AND type IN ('buy', 'amend')) = orders.amount
   AND EXISTS (SELECT 1 FROM transactions WHERE order_id = orders.id
@@ -296,8 +307,11 @@ export async function settleSellOrder(db: Db, order: OrderRow, navScaled: number
     || position.lots.reduce((sum, lot) => sum + lot.cost, 0) !== h.totalCost) {
     throw new Error("持仓与份额批次不一致，需核查后重试");
   }
+  // 延迟撮合时持仓可能已含更晚确认的买入，旧卖单不能消耗“未来”批次。
+  // 若当时可用批次不足，领域层会抛出技术不一致，订单保留 pending 待核查。
+  const eligibleLots = position.lots.filter(lot => lot.confirmDate <= order.confirmDate);
   const calc = calcRedeem({
-    lots: position.lots.map(lot => ({ id: lot.id, sharesScaled: lot.shares, costCents: lot.cost, confirmDate: lot.confirmDate })),
+    lots: eligibleLots.map(lot => ({ id: lot.id, sharesScaled: lot.shares, costCents: lot.cost, confirmDate: lot.confirmDate })),
     redeemSharesScaled: order.shares,
     navScaled,
     confirmDate: order.confirmDate,
@@ -309,6 +323,10 @@ export async function settleSellOrder(db: Db, order: OrderRow, navScaled: number
   const statements = [
     d1.prepare(`UPDATE orders SET status = 'confirmed', deal_nav = ?, deal_shares = ?, deal_amount = ?, fee = ?, settle_token = ?
       WHERE id = ? AND status = 'pending' AND shares = ?
+      -- 游标轮转或缺净值不能改变同一持仓的卖出顺序；与状态 CAS 一起原子检查。
+      AND NOT EXISTS (SELECT 1 FROM orders earlier WHERE earlier.user_id = orders.user_id
+        AND earlier.fund_code = orders.fund_code AND earlier.side = 'sell' AND earlier.status = 'pending'
+        AND (earlier.confirm_date < orders.confirm_date OR (earlier.confirm_date = orders.confirm_date AND earlier.id < orders.id)))
       AND EXISTS (SELECT 1 FROM holding WHERE user_id = ? AND fund_code = ? AND settle_version = ? AND total_shares = ? AND total_cost = ?)
       AND EXISTS (SELECT 1 FROM account WHERE user_id = ?)`)
       .bind(navScaled, order.shares, calc.totalNetCents, calc.totalFeeCents, token, order.id, order.shares, order.userId, order.fundCode, h.settleVersion, h.totalShares, h.totalCost, order.userId),
