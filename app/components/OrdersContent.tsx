@@ -56,7 +56,7 @@ export function OrdersContent({ orders, fundCode }: OrdersContentProps) {
           <OrderList orders={pendingOrders} renderActions={o => <OrderActions order={o} />} />
           <Paragraph type="secondary" className="mb-0 mt-3 text-xs">
             真实基金是 T+1 成交：交易日 15:00 前下单按当日净值，之后顺延至下一交易日。
-            系统每晚 20:30 拉取当日净值并撮合，此前均可撤单或改单。
+            系统在确认日净值发布后的后续轮次撮合，待确认期间均可撤单或改单。
           </Paragraph>
           <div className="mt-6" />
         </>

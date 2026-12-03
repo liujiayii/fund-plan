@@ -71,6 +71,27 @@
       "when": 1793285023922,
       "tag": "0009_panoramic_namor",
       "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1796288361670,
+      "tag": "0010_elite_calypso",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796289300000,
+      "tag": "0011_backfill_plan_buy_order_ids",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796289362610,
+      "tag": "0012_famous_tigra",
+      "breakpoints": true
     }
   ]
 }

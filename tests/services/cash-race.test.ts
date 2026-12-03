@@ -217,7 +217,11 @@ describe("现金账并发安全", () => {
 
     const row = (await db.select().from(orders).where(eq(orders.id, o.id)))[0]!;
     const flipped = await failOrder(db, row, "测试：业务失败", new Date());
-    expect(flipped).toBe(true);
+    // 新版退款与终态同批仲裁：没有可证明的冻结，状态与资金一起让路。
+    expect(flipped).toBe(false);
+    const unchanged = await db.query.orders.findFirst({ where: eq(orders.id, o.id) });
+    expect(unchanged!.status).toBe("pending");
+    expect(unchanged!.failReason).toBeNull();
 
     const [acc] = await db.select().from(account).where(eq(account.userId, userId));
     expect(acc.cash).toBe(INITIAL_CASH_CENTS);

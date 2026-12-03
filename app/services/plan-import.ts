@@ -1,5 +1,5 @@
 import type { Db } from "~/db/client";
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, sql } from "drizzle-orm";
 import { account, fund, orders, transactions } from "~/db/schema";
 import { centsToYuan } from "~/domain/money";
 import { lookupPlanFund } from "~/domain/plan-catalog";
@@ -134,10 +134,9 @@ export interface PlacePlanBuysInput {
  * 下单时刻固定成期次当天 13:30（螺丝钉的发布时间）：15:00 前申购吃当日净值，
  * 与主理人过去手动录入的口径完全一致。
  *
- * ⚠️ `transactions.orderId` 这里**刻意留空**：D1 的 batch 不把前面语句的结果
- * 喂给后面的语句，拿不到刚插入的订单 id。替代方案（先插订单拿 id 再扣款）
- * 会在第二个 batch 失败时留下「订单在、钱没扣」，比少一个外键严重得多。
- * 对账信息写在 note 里：期次 + 第几笔 + 基金代码。
+ * 冻结流水紧跟该订单的 INSERT，在同一 D1 batch 内用 last_insert_rowid()
+ * 关联刚创建的订单；两者之间不能插入其他自增表。这样既保留整期原子性，
+ * 也能让撮合/退款严格校验每张委托的净冻结金额。
  *
  * ⚠️ **现金必须走 `cashDelta` / `cashNow`**（见 `services/cash.ts` 的消费纪律）：
  * 这里是 1 次账户更新 + N 条流水的混合写入。绝对不要写成
@@ -244,7 +243,8 @@ export async function placePlanBuys(
       // 本批账户已扣满 totalCents，再补上「还没扣到的部分」= 这笔之后的余额。
       // 子查询读的是同一事务里 UPDATE 之后的真值，不是 JS 里推出来的快照。
       balance: cashNow(userId, totalCents - cumulative),
-      orderId: null,
+      // 前一条语句必须是这张订单的 INSERT，不能隔着另一张自增表的写入。
+      orderId: sql`last_insert_rowid()`,
       note: `计划导入 ${periodDate} 第 ${idx + 1}/${items.length} 笔：`
         + `申购 ${f.name}（${it.fundCode}），待 ${confirmDate} 确认`,
       createdAt,

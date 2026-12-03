@@ -244,6 +244,62 @@ describe("cancelOrder 撤单", () => {
 });
 
 describe("amendOrder 改单（原单直改）", () => {
+  it("买单改单金额写入失败时现金和流水一起回滚，重试只扣一次差额", async () => {
+    const db = getDb(env.DB);
+    await seedFund();
+    const userId = await seedUser();
+    const { orderId } = await placeBuyOrder(db, env, {
+      userId,
+      fundCode: "000001",
+      amountCents: 100000,
+      now: NOW,
+    });
+    const before = {
+      order: await db.query.orders.findFirst({ where: eq(orders.id, orderId) }),
+      account: await db.query.account.findFirst({ where: eq(account.userId, userId) }),
+      transactions: await db.select().from(transactions).orderBy(transactions.id),
+    };
+    // 真实 SQLite 故障：旧实现会先提交差额，随后才在订单更新处抛错。
+    await env.DB.exec("CREATE TRIGGER reject_amend_amount BEFORE UPDATE OF amount ON orders WHEN NEW.amount = 120000 BEGIN SELECT RAISE(ABORT, 'amend amount failure'); END");
+    try {
+      await expect(amendOrder(db, userId, orderId, { amountCents: 120000 }, NOW)).rejects.toThrow();
+      expect({
+        order: await db.query.orders.findFirst({ where: eq(orders.id, orderId) }),
+        account: await db.query.account.findFirst({ where: eq(account.userId, userId) }),
+        transactions: await db.select().from(transactions).orderBy(transactions.id),
+      }).toEqual(before);
+    }
+    finally {
+      await env.DB.exec("DROP TRIGGER reject_amend_amount");
+    }
+    await amendOrder(db, userId, orderId, { amountCents: 120000 }, NOW);
+    expect((await db.query.orders.findFirst({ where: eq(orders.id, orderId) }))!.amount).toBe(120000);
+    expect((await db.query.account.findFirst({ where: eq(account.userId, userId) }))!.cash).toBe(INITIAL_CASH_CENTS - 120000);
+    const amendments = await db.select().from(transactions).where(eq(transactions.type, "amend"));
+    expect(amendments.map(tx => tx.amount)).toEqual([-20000]);
+  });
+
+  it("买单改单流水插入失败时订单金额和现金均不变", async () => {
+    const db = getDb(env.DB);
+    await seedFund();
+    const userId = await seedUser();
+    const { orderId } = await placeBuyOrder(db, env, {
+      userId,
+      fundCode: "000001",
+      amountCents: 100000,
+      now: NOW,
+    });
+    await env.DB.exec("CREATE TRIGGER reject_amend_ledger BEFORE INSERT ON transactions WHEN NEW.type = 'amend' BEGIN SELECT RAISE(ABORT, 'amend ledger failure'); END");
+    try {
+      await expect(amendOrder(db, userId, orderId, { amountCents: 120000 }, NOW)).rejects.toThrow();
+      expect((await db.query.orders.findFirst({ where: eq(orders.id, orderId) }))!.amount).toBe(100000);
+      expect((await db.query.account.findFirst({ where: eq(account.userId, userId) }))!.cash).toBe(INITIAL_CASH_CENTS - 100000);
+      expect(await db.select().from(transactions).where(eq(transactions.type, "amend"))).toHaveLength(0);
+    }
+    finally {
+      await env.DB.exec("DROP TRIGGER reject_amend_ledger");
+    }
+  });
   it("买单改小金额：订单更新、退差额现金、追加 amend 流水", async () => {
     const db = getDb(env.DB);
     await seedFund();

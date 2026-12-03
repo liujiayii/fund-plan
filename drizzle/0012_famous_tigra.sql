@@ -1,0 +1,1 @@
+CREATE INDEX `idx_tx_order_type` ON `transactions` (`order_id`,`type`);

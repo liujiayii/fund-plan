@@ -197,7 +197,7 @@ export default function MeDca({ loaderData }: Route.ComponentProps) {
           <Typography.Text strong>10:00</Typography.Text>
           {" "}
           扫描到期的定投计划并自动下单，
-          当晚 20:30 按当日净值撮合确认。现金不足时该期跳过，不影响其他计划。
+          确认日净值发布后，系统在后续轮次撮合确认。待确认期间可在订单页撤单或改单。现金不足时该期跳过，不影响其他计划。
         </Paragraph>
       </SectionCard>
 

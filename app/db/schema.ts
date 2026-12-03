@@ -81,6 +81,12 @@ export const fundNav = sqliteTable(
   ],
 );
 
+/** Cron 小批续跑游标；使用 D1，避免高频调度挤占 KV 每日写入额度。 */
+export const cronState = sqliteTable("cron_state", {
+  job: text("job").primaryKey(),
+  cursor: text("cursor").notNull().default(""),
+});
+
 // ==================== 用户维度表（每人一套）====================
 
 /** 用户 */
@@ -183,6 +189,8 @@ export const holding = sqliteTable(
     totalShares: integer("total_shares").notNull().default(0),
     /** 总成本（分） */
     totalCost: integer("total_cost").notNull().default(0),
+    /** 撮合乐观锁版本；同一持仓的并发订单必须基于最新快照重算。 */
+    settleVersion: integer("settle_version").notNull().default(0),
   },
   t => [primaryKey({ columns: [t.userId, t.fundCode] })],
 );
@@ -224,6 +232,8 @@ export const orders = sqliteTable(
     fee: integer("fee"),
     /** 失败原因 */
     failReason: text("fail_reason"),
+    /** 单笔原子撮合的仲裁标记，只供同一批 SQL 内的条件写入使用。 */
+    settleToken: text("settle_token"),
     createdAt: integer("created_at").notNull(),
   },
   t => [
@@ -289,7 +299,11 @@ export const transactions = sqliteTable(
     note: text("note").notNull().default(""),
     createdAt: integer("created_at").notNull(),
   },
-  t => [index("idx_tx_user_created").on(t.userId, t.createdAt)],
+  t => [
+    index("idx_tx_user_created").on(t.userId, t.createdAt),
+    // 高频撮合按订单汇总冻结流水；避免每确认一单都全表扫描现金账。
+    index("idx_tx_order_type").on(t.orderId, t.type),
+  ],
 );
 
 /** 签到记录 */
@@ -430,6 +444,7 @@ export const feedbackVote = sqliteTable(
 export const schema = {
   fund,
   fundNav,
+  cronState,
   user,
   session,
   account,

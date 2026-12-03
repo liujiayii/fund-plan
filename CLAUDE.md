@@ -47,7 +47,8 @@ pnpm test:workers tests/services/settle.test.ts
 
 ```bash
 curl "http://localhost:5173/cdn-cgi/handler/scheduled?cron=0+2+*+*+*"    # 定投扫描
-curl "http://localhost:5173/cdn-cgi/handler/scheduled?cron=30+12+*+*+*"  # 净值同步+撮合
+curl "http://localhost:5173/cdn-cgi/handler/scheduled?cron=%2A%2F10+0-15+%2A+%2A+%2A"  # 净值同步
+curl "http://localhost:5173/cdn-cgi/handler/scheduled?cron=5-59%2F10+0-15+%2A+%2A+%2A"  # 独立撮合
 ```
 
 **查 Worker 日志与本地数据（比翻终端方便）：**
@@ -120,26 +121,32 @@ Cloudflare 的 `env`/`ctx` 由 `workers/app.ts` 注入 `CloudflareContext`，
 FIFO 逐批消耗，每批按各自持有天数查阶梯费率——所以一笔赎回可能同时按
 1.5% 和 0.5% 两档计费。**只存持仓汇总算不出正确赎回费**，这是 `share_lot` 存在的唯一理由。
 
-两者在同一个 `db.batch()` 内同步维护，`app/domain/portfolio.ts` 的 `reconcile()`
-是撮合后的自检闸门：Σ`share_lot` 必须与 `holding` 完全一致。
+两者在同一个 D1 batch 内同步维护，必须保持 `app/domain/portfolio.ts` 的
+`reconcile()` 所刻画的恒等式：Σ`share_lot` 与 `holding` 完全一致。
 
-### 撮合的两条铁律
+### 撮合的三条铁律
 
 `app/services/settle.ts`：
 
-1. **幂等**——只处理 `status='pending'` 且 `confirm_date <= 今天` 的订单，确认后立刻置
-   `confirmed`。Cron 会重试，同一订单撮合两次就是重复成交。
+1. **幂等**——只处理 `status='pending'` 且 `confirm_date <= 今天` 的订单，
+   订单状态与资产在同一 batch 内确认。Cron 会重试，同一订单撮合两次就是重复成交。
 2. **拉不到净值时订单保持 pending 顺延，绝不判失败**。网络抖动不该让用户的单子消失。
+3. **整笔原子提交**——订单 CAS、份额、持仓、现金与流水使用同一个 D1 batch；
+   `settle_token` 隔离本次尝试，赎回用 `settle_version` 与批次汇总校验防过期快照。
+   技术异常整批回滚并保持 pending，不能当成业务失败退款。
 
 买单在下单时**立即冻结现金**（`app/services/trade.ts`），业务失败时在
 `failOrder()` 里退还；赎回单则把待确认份额计入占用，防止同一批份额被重复赎回。
 
 ### D1 没有交互式事务
 
-多表写入必须用 `db.batch([...])` 一次原子提交。`settle.ts` 里有 `runBatch()` 辅助函数
-处理空数组与元组类型收窄。
+多表写入必须用 D1 batch 一次原子提交；撮合使用 `db.$client.batch()` 将原生条件 SQL 与
+订单 CAS 一起提交。通用 `runBatch()` 辅助函数在 `app/db/client.ts`，处理空数组与元组类型收窄。
 
-### D1 免费版每请求 50 条查询是硬顶
+### D1 免费版每次 invocation 50 次查询调用是硬顶
+
+一次 `batch()` 内的多条 SQL 合计按一次查询调用计算，但绑定参数限制按每条 SQL 检查，
+每日读写行数仍按实际 SQL 与索引操作累计。净值与撮合各限 40 次调用，余量不能靠 catch 异常重置。
 
 列表/聚合页严禁 N+1。旧版 `/admin` 逐人调 `getPortfolio`（每人 2~4 条查询），
 用户过 ~10 人直接 500。正确姿势见 `listUsersOverview`：查询数与用户数无关，
@@ -158,14 +165,19 @@ admin **另有只读后台**（PR #34）：`/admin` 用户列表 + 全局统计�
 
 ### Cron 调度
 
-`workers/app.ts` 的 `scheduled` 按 `controller.cron` 分派。表达式一律写 UTC：
+`workers/app.ts` 的 `scheduled` 委托 `app/services/scheduled.ts` 按 `controller.cron` 分派。
+表达式一律写 UTC：
 
-| UTC           | 北京时间 | 任务                           |
-| ------------- | -------- | ------------------------------ |
-| `0 2 * * *`   | 10:00    | 定投扫描 → 生成 pending 申购单 |
-| `30 12 * * *` | 20:30    | 拉当日净值 → 撮合 pending 订单 |
+| UTC                  | 北京时间                 | 任务                           |
+| -------------------- | ------------------------ | ------------------------------ |
+| `0 2 * * *`          | 10:00                    | 定投扫描 → 生成 pending 申购单 |
+| `*/10 0-15 * * *`    | 08:00～23:50，每 10 分钟 | 有界同步净值                   |
+| `5-59/10 0-15 * * *` | 08:05～23:55，每 10 分钟 | 独立撮合，余量内清过期会话     |
 
-顺序不能颠倒（先同步净值再撮合），每个任务独立 try/catch。
+净值与撮合必须分成不同 invocation，各自限 40 次实际 D1 调用、4 分钟停止发起阈值，错峰 5 分钟；预留在途拉取和提交余量，已启动的原子批次完整结束。
+有界小轮消化积压，QDII 等晚发净值次晨继续补；缺确认日净值的订单保持 pending。
+输出 JSON 汇总；技术异常及净值实际尝试后全部拉空均记原因后抛出，让 invocation 如实失败，
+空清单与正常预算续跑不报错。定投逐计划 failed 汇总保持原有语义，扫描直接抛出的异常继续抛出。
 
 ## 已知陷阱
 
@@ -311,7 +323,7 @@ KV。改相关代码的五条纪律：
   盘中抓到的当天实时价会被 7 天 TTL 冻在缓存里。
 - **时间预算分档**：有人等着的路径 `NAV_FETCH_TIMEOUT_MS`(8s)，cron / 后台回填
   `NAV_FETCH_TIMEOUT_BACKGROUND_MS`(12s)；lsjz 翻页某一波全败即收手；`syncNav`
-  另有 8 分钟总预算（cron 墙钟硬顶 15 分钟）。
+  自身默认 8 分钟总预算，Cron 显式传 4 分钟及 40 次 D1 调用上限，剩余清单留给下一轮。
 - ⚠️ **`ctx.waitUntil` 只有响应后 30 秒**（同请求内共享，超时被取消且**什么都没
   写**），Free 档 CPU 仅 10ms 且与 SSR 共享 ⇒ 后台任务只放**一次翻页波**的量级
   （`NAV_PAGE_BACKFILL_MAX_ROWS = 100`），**400 行的长历史回填不在请求里做**。

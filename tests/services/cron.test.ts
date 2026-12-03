@@ -5,6 +5,7 @@ import { getDb } from "~/db/client";
 import {
   account,
   checkin,
+  cronState,
   dcaPlan,
   fund,
   fundNav,
@@ -19,7 +20,8 @@ import { DEFAULT_REDEEM_TIERS } from "~/domain/redeem";
 import { lastClosedTradingDay } from "~/domain/trading-calendar";
 import { registerUser } from "~/services/auth";
 import { createDcaPlan } from "~/services/dca-service";
-import { settlePendingOrders, syncNav } from "~/services/settle";
+import { syncNav } from "~/services/nav-sync";
+import { settlePendingOrders } from "~/services/settle";
 
 /**
  * Cron 任务的行为验证。
@@ -32,6 +34,7 @@ import { settlePendingOrders, syncNav } from "~/services/settle";
 
 async function resetAll() {
   const db = getDb(env.DB);
+  await db.delete(cronState);
   await db.delete(transactions);
   await db.delete(shareLot);
   await db.delete(holding);
@@ -372,12 +375,14 @@ describe("Cron：定投扫描 → 撮合 全链路", () => {
     });
 
     const fetched: string[] = [];
+    let clock = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
         fetched.push(String(url));
-        // 每次拉取都超过预算 ⇒ 只可能尝试第一只
-        await new Promise(r => setTimeout(r, 60));
+        // 首次拉取后才越过预算，避免全量测试时 D1 调度耗时让首只都没机会尝试。
+        clock += 41;
         return new Response(
           JSON.stringify({
             TotalCount: 1,
@@ -431,11 +436,13 @@ describe("Cron：定投扫描 → 撮合 全链路", () => {
     });
 
     const fetched: string[] = [];
+    let clock = 0;
+    vi.spyOn(Date, "now").mockImplementation(() => clock);
     vi.stubGlobal(
       "fetch",
       vi.fn(async (url: string) => {
         fetched.push(String(url));
-        await new Promise(r => setTimeout(r, 60));
+        clock += 41;
         return new Response(
           JSON.stringify({
             TotalCount: 1,
