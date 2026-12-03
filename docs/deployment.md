@@ -49,7 +49,7 @@ npx wrangler kv namespace create KV
 pnpm db:migrate:prod
 ```
 
-这会在线上 D1 里建好 10 张表。
+这会按 `drizzle/` 中的迁移在 D1 建表并补齐列。Cron 续跑依赖 `cron_state`、订单 `settle_token` 与持仓 `settle_version`，本次升级必须先迁移再部署。
 
 ## 5. 部署
 
@@ -66,11 +66,16 @@ pnpm deploy
 Cloudflare Dashboard → Workers & Pages → 你的 Worker → Settings → Trigger Events，
 应能看到三条 Cron：
 
-| 表达式（UTC） | 北京时间 | 作用                                    |
-| ------------- | -------- | --------------------------------------- |
-| `0 2 * * *`   | 10:00    | 定投扫描，为到期计划生成 pending 申购单 |
-| `30 12 * * *` | 20:30    | 拉当日净值 + 撮合所有 pending 订单      |
-| `30 13 * * *` | 21:30    | 同一段撮合的幂等兜底（防 CF 漏派发）    |
+| 表达式（UTC） | 北京时间 | 作用 |
+| --- | --- | --- |
+| `0 2 * * *` | 10:00 | 定投扫描，为到期计划生成 pending 申购单 |
+| `*/10 0-15 * * *` | 08:00～23:50，每 10 分钟 | 净值同步，有界小轮续跑 |
+| `5-59/10 0-15 * * *` | 08:05～23:55，每 10 分钟 | 独立撮合，与同步错峰；次晨继续补晚发净值 |
+
+本项目使用三条表达式，一天共 **193 次触发**（96 + 96 + 1），
+不是每天三次。净值同步与撮合分属不同 invocation，各有 40 次实际 D1 调用与 4 分钟预算；
+QDII 等净值迟发时保留 pending，下一轮及次晨继续重试。Cron 配置传播可能需要时间，
+部署后检查新表达式及 `cron.nav` / `cron.settle` JSON 日志，不能只看旧的 20:30 日志。
 
 ### 注册管理员账号
 
@@ -81,7 +86,7 @@ Cloudflare Dashboard → Workers & Pages → 你的 Worker → Settings → Trig
 
 1. 访问 `/funds/000001`，应能看到真实的基金档案与净值曲线
 2. 买入 1000 元，`/me/orders` 应出现一笔 `待确认` 订单
-3. 等当晚 20:30 Cron 跑完（或在 Dashboard 手动触发），订单应变 `已确认`
+3. 等确认日净值发布并被同步后，下一轮错峰撮合应把订单变为 `已确认`；晚发净值可能次晨才齐
 4. `/me/holdings` 应出现持仓
 
 ## 搜索引擎收录（SEO）
@@ -125,7 +130,25 @@ Cloudflare Dashboard → Workers & Pages → 你的 Worker → Settings → Trig
 | D1 存储      | 5 GB        | 净值数据很小        |
 | KV 读        | 10 万次/天  | 充裕（基金页一次约 8 次 get） |
 | KV 写        | 1000 次/天  | ⚠️ 最紧的一环，见下 |
-| Cron         | 支持        | 每天 3 次           |
+| Cron trigger | 5 条/账户 | 本项目 3 条表达式，每日共 193 次触发 |
+
+Cron trigger 免费档当前为每账户 5 条，额度按账户而非单个 Worker 计算（[官方限制](https://developers.cloudflare.com/workers/platform/limits/)）。
+
+**高频 Cron 的预算按两层核算**：每轮最多 40 次实际数据库调用（`batch()` 里的多条语句合计
+按一次 invocation 查询调用计算），净值与撮合两条高频任务的理论上界共为 192 × 40 = **7680 次调用/天**，
+不含定投扫描。它与每日读写行数额度不是一个量纲：batch 内每条 SQL 扫描/写入的行以及索引维护仍然计费。
+
+假设有 113 只活跃基金，每次都无条件 upsert 最近 20 行，那么 96 轮会产生
+113 × 20 × 96 = **216960 条净值写入/天**，仅这部分就超过免费写行额度。
+当前同步会比较库内数据，只写新增或变化的净值；稳定期每只基金一天通常只增加一条，
+游标存 D1，不占 KV 写次数。首次回填、上游净值修正、订单成交及索引维护都应另外计入，
+不能据「113 条新净值」宣称总写入也只有 113 行。部署后在 D1 Metrics 检查 `rows_read/rows_written` 的实际峰值。
+
+`cron.nav` 日志给出 `synced/funds/attempted/empty/deferred/queries`，`cron.settle` 给出
+`confirmed/skipped/failed/errors/deferred/remaining/queries`；预算用完留下的 `deferred` 是正常续跑。
+`errors > 0`、任务直接抛错、净值实际尝试后全部拉空均使该 invocation 失败；空清单正常返回。
+不能把技术故障与业务 `failed`、缺净值 `skipped` 混为一谈。
+只读积压、现金与份额对账 SQL，以及历史中间态的安全恢复步骤见 [development.md](development.md#cron-查询预算积压与原子性排查)。
 
 **KV 写入是最紧的一环（1000 次/天；读有 10 万次，差两个数量级）**。
 
@@ -212,4 +235,4 @@ npx wrangler rollback --message "回滚原因"
 
 注意：**回滚只回滚代码，不回滚数据库迁移**。如果新版本加了表/列，
 回滚后旧代码不会用到它们，一般无害；但如果迁移删了列，回滚会导致旧代码报错。
-本项目目前只有一个初始迁移，暂无此风险。
+本项目已包含多个增量迁移；回滚前核对代码使用的表与列，尤其是 Cron 续跑与原子撮合所需字段。

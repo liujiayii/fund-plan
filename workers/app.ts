@@ -8,9 +8,8 @@ import {
 } from "../app/domain/anon-page-cache";
 import { pageCacheControl } from "../app/domain/page-cache-header";
 import { isPageVisit, parseVisitorId, visitorCookie } from "../app/domain/visit";
-import { scanDcaPlans } from "../app/services/dca-service";
-import { purgeExpiredSessions, readTokenFromRequest } from "../app/services/session";
-import { settlePendingOrders, syncNav } from "../app/services/settle";
+import { runScheduled } from "../app/services/scheduled";
+import { readTokenFromRequest } from "../app/services/session";
 import { recordVisit } from "../app/services/stats-service";
 
 /**
@@ -27,13 +26,6 @@ const requestHandler = createRequestHandler(
   () => import("virtual:react-router/server-build"),
   import.meta.env.MODE,
 );
-
-/** Cron 表达式 → 任务名，注释标注对应北京时间（UTC+8） */
-const CRON_DCA_SCAN = "0 2 * * *"; // 北京 10:00
-const CRON_SETTLE = "30 12 * * *"; // 北京 20:30
-// 北京 21:30 —— 撮合兜底重跑（幂等），与 20:30 同一段逻辑：
-// CF 偶发漏派发触发（2026-09-10 实测），或东财净值当晚还没发布完
-const CRON_SETTLE_RETRY = "30 13 * * *";
 
 /**
  * 从 Request 抽出访问判定所需的方法与三个请求头，喂给纯函数 isPageVisit。
@@ -250,67 +242,8 @@ export default {
     return requestHandler(request, context);
   },
 
-  /**
-   * Cron 定时任务入口。
-   *
-   *   "0 2 * * *"（北京 10:00）  → 定投扫描：为到期计划生成 pending 申购单
-   *   "30 12 * * *"（北京 20:30）→ 净值同步 + T+1 撮合确认
-   *
-   * 每个任务独立 try/catch：一个挂了不能让整个 Cron 崩掉，
-   * 否则另一个任务也跑不成。
-   */
+  /** 三类 Cron 各占独立 invocation，预算、异常状态与结构化汇总由应用层统一管理。 */
   async scheduled(controller, env, _ctx) {
-    const db = getDb(env.DB);
-    const now = new Date(controller.scheduledTime);
-    console.log(`[cron] 触发：${controller.cron}`);
-
-    if (controller.cron === CRON_DCA_SCAN) {
-      try {
-        const r = await scanDcaPlans(db, env, now);
-        console.log(
-          `[cron] 定投扫描完成：触发 ${r.triggered}、跳过 ${r.skipped}、失败 ${r.failed}`,
-        );
-      }
-      catch (err) {
-        console.error("[cron] 定投扫描异常：", err);
-      }
-      return;
-    }
-
-    if (controller.cron === CRON_SETTLE || controller.cron === CRON_SETTLE_RETRY) {
-      // 先同步净值，再撮合——顺序不能颠倒，否则撮合拿不到当日净值。
-      // 两个表达式跑同一段逻辑：21:30 是 20:30 的幂等兜底
-      // （漏派发 / 东财净值晚发布都能在这一轮补上）
-      try {
-        const s = await syncNav(db, env);
-        console.log(
-          `[cron] 净值同步完成：写入 ${s.synced} 条（尝试 ${s.attempted}/${s.funds} 只，拉空 ${s.empty} 只）`,
-        );
-      }
-      catch (err) {
-        console.error("[cron] 净值同步异常：", err);
-      }
-
-      try {
-        const r = await settlePendingOrders(db, env, now);
-        console.log(
-          `[cron] 撮合完成：确认 ${r.confirmed}、顺延 ${r.skipped}、失败 ${r.failed}`,
-        );
-      }
-      catch (err) {
-        console.error("[cron] 撮合异常：", err);
-      }
-
-      // 顺手清理过期会话，避免 session 表无限增长
-      try {
-        await purgeExpiredSessions(db);
-      }
-      catch (err) {
-        console.error("[cron] 清理过期会话异常：", err);
-      }
-      return;
-    }
-
-    console.warn(`[cron] 未识别的表达式：${controller.cron}`);
+    await runScheduled(controller, env);
   },
 } satisfies ExportedHandler<Env>;

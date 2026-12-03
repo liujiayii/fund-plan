@@ -450,6 +450,12 @@ export interface NavHistoryFetch {
   complete: boolean;
 }
 
+/** 定向补旧订单的确认日；避免永远困在接口最近几十条净值之外。 */
+export interface NavDateRange {
+  startDate: string;
+  endDate: string;
+}
+
 /**
  * 拉取历史净值序列（按日期倒序，最新在前）+ 完整度信号。
  *
@@ -471,6 +477,7 @@ export async function fetchNavHistoryDetailed(
   code: string,
   wantRows = 60,
   timeoutMs = NAV_FETCH_TIMEOUT_MS,
+  range?: NavDateRange,
 ): Promise<NavHistoryFetch> {
   /** 接口单页实际上限（实测值；写大无效，写 ≥400 直接回空） */
   const PAGE_SIZE = 20;
@@ -483,7 +490,8 @@ export async function fetchNavHistoryDetailed(
   ): Promise<{ rows: NavRow[]; totalCount: number | null }> => {
     const url
       = `https://api.fund.eastmoney.com/f10/lsjz`
-        + `?fundCode=${encodeURIComponent(code)}&pageIndex=${pageIndex}&pageSize=${PAGE_SIZE}`;
+        + `?fundCode=${encodeURIComponent(code)}&pageIndex=${pageIndex}&pageSize=${PAGE_SIZE}${
+          range ? `&startDate=${encodeURIComponent(range.startDate)}&endDate=${encodeURIComponent(range.endDate)}` : ""}`;
     const resp = await fetchWithTimeout(url, { headers: EM_WEB_HEADERS }, timeoutMs);
     const json = (await resp.json()) as {
       TotalCount?: number;
@@ -577,8 +585,9 @@ export async function fetchNavHistory(
   code: string,
   wantRows = 60,
   timeoutMs = NAV_FETCH_TIMEOUT_MS,
+  range?: NavDateRange,
 ): Promise<NavRow[]> {
-  return (await fetchNavHistoryDetailed(env, code, wantRows, timeoutMs)).rows;
+  return (await fetchNavHistoryDetailed(env, code, wantRows, timeoutMs, range)).rows;
 }
 
 /**

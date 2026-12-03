@@ -129,8 +129,10 @@ curl http://localhost:5173/cdn-cgi/local/explorer/api/storage/kv/namespaces
 ```bash
 # 定投扫描（北京 10:00 那个）
 curl "http://localhost:5173/cdn-cgi/handler/scheduled?cron=0+2+*+*+*"
-# 净值同步 + 撮合（北京 20:30 那个）
-curl "http://localhost:5173/cdn-cgi/handler/scheduled?cron=30+12+*+*+*"
+# 净值同步（北京 08:00～23:50，每 10 分钟一轮）
+curl "http://localhost:5173/cdn-cgi/handler/scheduled?cron=%2A%2F10+0-15+%2A+%2A+%2A"
+# 撮合（错峰 5 分钟，另一次 invocation 独享 D1 预算）
+curl "http://localhost:5173/cdn-cgi/handler/scheduled?cron=5-59%2F10+0-15+%2A+%2A+%2A"
 ```
 
 直接查本地 D1：
@@ -430,8 +432,8 @@ TTFB 上（实测失败轮 +1.15s、成功轮最高 +7.3s）。`fetchIndexNav` �
    cron / 后台回填用 `NAV_FETCH_TIMEOUT_BACKGROUND_MS`（12s）——实测 lsjz 单页
    从边缘要 7~8s，正贴着 8s 线，一页被掐断就是「今晚订单整晚顺延」。另外
    lsjz 翻页**某一波全败即收手**，别把剩下波次一路打完（400 行 = 4 波）；
-   `syncNav` 还有一层 **8 分钟总预算**（cron 墙钟硬顶 15 分钟，超预算收手，
-   剩下的留给 21:30 那轮幂等重跑）。
+   `syncNav` 自身默认 **8 分钟总预算**；高频 Cron 显式收紧为 **4 分钟**，
+   另外限 40 次实际 D1 调用，剩余清单交给 10 分钟后的下一轮（见文末 Cron 专节）。
 5. **别让访客等回填**：基金页 loader 只在「库里一行都没有」时才 `await`
    回填（没数据的页是废页，爬虫只来一次）；有数据但残缺时**现有序列先渲染**，
    回填丢 `ctx.waitUntil`——下次访问或爬虫就齐了。
@@ -519,3 +521,136 @@ HAVING ABS(a.cash - COALESCE(SUM(t.amount), 0)) > 0;
 UPDATE transactions SET balance = balance - 2000000 WHERE user_id = 2 AND id >= 180;
 UPDATE account SET cash = cash - 2000000 WHERE user_id = 2;
 ```
+
+## Cron 查询预算、积压与原子性排查
+
+### 分开 invocation，小轮续跑
+
+`workers/app.ts` 的 `scheduled` 只委托 `app/services/scheduled.ts`，调度如下（表达式为 UTC）：
+
+| 表达式 | 北京时间 | 单次 invocation 的职责 |
+| --- | --- | --- |
+| `0 2 * * *` | 10:00 | 定投扫描，生成 pending 订单 |
+| `*/10 0-15 * * *` | 08:00～23:50，每 10 分钟 | 净值同步；不撮合、不清会话 |
+| `5-59/10 0-15 * * *` | 08:05～23:55，每 10 分钟 | 只用库内净值撮合；余量内清过期会话 |
+
+净值与撮合各限 **40 次实际 D1 调用、4 分钟**。达到预算是正常续跑，剩余工作交给下一轮，
+不要为了「一轮全清」拉高到平台硬顶。`syncNav` 函数自身仍保留 8 分钟默认值以兼容其他调用者，
+Cron 显式传入 4 分钟。日间反复拉不到的净值继续等待，QDII 等当晚未发布的历史净值可以在次晨
+08:00 同步后，于 08:05 起继续撮合；绝不能把缺净值订单改为 failed。
+
+**D1 查询次数与 SQL 语句数不同**：按 [D1 官方限制](https://developers.cloudflare.com/d1/platform/limits/)，
+Free 档每次 Worker invocation 最多 50 次查询，单次 `batch()` 中的多条语句合计按一次调用计算。
+本项目用 40 次实际数据库调用留出余量；绑定参数限制仍按各条语句分别满足，不能借 batch 绕过。
+每日 `rows_read` / `rows_written` 则看真正扫描和写入的行，各语句与索引的成本都存在，
+不能把「一次 batch」误算成只读写一行。净值高频重试只写新增或变更的行，详见部署指南的额度估算。
+
+撮合先为整笔订单预留调用预算，再开始原子提交，禁止中途用光额度留下半笔成交。
+过期会话仅在撮合返回后仍有一次查询与时间余量时清理，计入同一份 40 次预算。
+定投维持逐计划 `triggered/skipped/failed` 汇总；本次也将扫描函数直接抛出的异常改成记日志后继续抛出。
+逐计划的 `failed` 语义保持原样，没有在这次补做定投扫描的全套查询预算改造。
+
+### 汇总与告警口径
+
+调度输出 JSON，筛选 `event` 即可区分任务：
+
+- `cron.nav`：`synced` 是新增/变更净值行数；`funds/attempted/empty/deferred` 是基金数；`queries` 是实际数据库调用数。
+- `cron.settle`：`confirmed/skipped/failed/errors/deferred/remaining/queries`；另有 `sessionsPurged`。
+  `queries` 包含本轮尝试清会话的那一次调用。`skipped` 表示缺净值或竞争让路，`deferred` 表示预算留待后轮，
+  `remaining` 表示到期未完成订单；`failed` 是明确业务非法，`errors` 是技术故障，不能混成一个数字。
+- `cron.error`：`error` 明确写入 `String(err)`。服务抛错、撮合汇总中 `errors > 0`、清会话失败均会继续抛出，
+  让 Cloudflare invocation 标记失败；已完成订单的 `cron.settle` 汇总仍保留。净值本轮实际尝试过且全部拉空时，
+  也先输出汇总再抛错；空清单不报错。部分拉空、缺净值及预算耗尽按正常等待记录，
+  不能靠 invocation 失败数单独判断同步健康度。
+
+观察连续多轮的 `remaining/deferred` 是否下降。若 pending 长期不降，先查它需要的**确认日净值**，
+而非只看基金「最新一天」是否更新；历史缺一天，同样无法成交。净值同步的 D1 游标让清单轮转，
+重复进入同一轮也不能让少数长时间拉空的基金永久挡住后面的基金。
+
+### 先只读检查，再决定修复
+
+以下 SQL 先在本地或导出的备份上验证；线上只读检查可用
+`pnpm exec wrangler d1 execute fund-plan-db --remote --command "<SQL>"`。
+日期统一由 SQLite 的 UTC 时间加 8 小时得到北京时间，避免排障终端时区改变口径。
+
+```sql
+-- 按基金、确认日看积压及对应净值是否存在。
+SELECT o.fund_code, o.confirm_date, COUNT(*) AS pending_orders,
+       MAX(CASE WHEN n.nav_date IS NOT NULL THEN 1 ELSE 0 END) AS has_nav
+FROM orders o
+LEFT JOIN fund_nav n
+  ON n.fund_code = o.fund_code AND n.nav_date = o.confirm_date
+WHERE o.status = 'pending'
+  AND o.confirm_date <= date('now', '+8 hours')
+GROUP BY o.fund_code, o.confirm_date
+ORDER BY o.confirm_date, o.fund_code;
+
+-- 续跑游标是调度状态，不能据此认定订单已成交。
+SELECT job, cursor FROM cron_state ORDER BY job;
+
+-- 已确认赎回必须有对应 sell 入账流水；正常情况下返回 0 行。
+SELECT o.id, o.user_id, o.fund_code, o.confirm_date, o.deal_amount, o.fee
+FROM orders o
+WHERE o.status = 'confirmed' AND o.side = 'sell'
+  AND NOT EXISTS (
+    SELECT 1 FROM transactions t WHERE t.order_id = o.id AND t.type = 'sell'
+  );
+
+-- 买单已确认却没有批次只是待核实疑点：全额赎回也会正常删除原批次。
+SELECT o.id, o.user_id, o.fund_code, o.confirm_date, o.deal_shares
+FROM orders o
+WHERE o.status = 'confirmed' AND o.side = 'buy'
+  AND NOT EXISTS (SELECT 1 FROM share_lot l WHERE l.order_id = o.id);
+
+-- 对账：批次汇总必须等于持仓，含「只有批次、没有 holding」的遗漏。
+WITH lots AS (
+  SELECT user_id, fund_code, SUM(shares) AS shares, SUM(cost) AS cost
+  FROM share_lot GROUP BY user_id, fund_code
+), keys AS (
+  SELECT user_id, fund_code FROM holding
+  UNION SELECT user_id, fund_code FROM lots
+)
+SELECT k.user_id, k.fund_code,
+       COALESCE(h.total_shares, 0) - COALESCE(l.shares, 0) AS shares_gap,
+       COALESCE(h.total_cost, 0) - COALESCE(l.cost, 0) AS cost_gap
+FROM keys k
+LEFT JOIN holding h ON h.user_id = k.user_id AND h.fund_code = k.fund_code
+LEFT JOIN lots l ON l.user_id = k.user_id AND l.fund_code = k.fund_code
+WHERE COALESCE(h.total_shares, 0) <> COALESCE(l.shares, 0)
+   OR COALESCE(h.total_cost, 0) <> COALESCE(l.cost, 0);
+
+-- 现金与只增不改的账本相符；正常情况下返回 0 行。
+SELECT a.user_id, a.cash, COALESCE(SUM(t.amount), 0) AS ledger_cash
+FROM account a LEFT JOIN transactions t ON t.user_id = a.user_id
+GROUP BY a.user_id
+HAVING a.cash <> COALESCE(SUM(t.amount), 0);
+```
+
+新撮合把订单 CAS、份额批次、持仓、现金及流水放进**同一个 D1 batch**：本次尝试的唯一
+`settle_token` 限定后续写入，赎回再用持仓 `settle_version` 与批次汇总校验抵挡过期快照。
+技术异常整批回滚，订单仍 pending，恢复依赖的是下轮幂等重试，无需手改 status。
+预算超限也走正常续跑，别为清 backlog 直接改 confirmed 或跳过成交明细。
+
+这次升级包含三条迁移：`0010` 增加续跑游标与撮合守卫字段；`0011` 只回填能够
+严格证明归属的旧计划导入冻结流水 `order_id`，不改金额、余额、份额或订单状态；
+`0012` 为按订单核对冻结增加索引。新导入在原子批次内直接关联订单。
+旧导入的备注、数量或原始金额不满足回填条件时仍保留空关联，需逐单核查，不能按同额猜配。
+
+旧版「先 confirmed、后写资产」若曾在两步之间崩溃，升级代码不会自动修正历史中间态。
+检查发现疑点后先导出备份，再读单笔完整链路：
+
+```sql
+-- 把 123 换成待核实订单号；读取同一基金的后续赎回，才能判断买批次是否已合法耗尽。
+SELECT * FROM orders WHERE id = 123;
+SELECT * FROM transactions WHERE order_id = 123 ORDER BY id;
+SELECT * FROM share_lot WHERE order_id = 123 ORDER BY id;
+SELECT * FROM orders
+WHERE user_id = (SELECT user_id FROM orders WHERE id = 123)
+  AND fund_code = (SELECT fund_code FROM orders WHERE id = 123)
+ORDER BY id;
+```
+
+**不要批量把「confirmed 缺批次」重置 pending**：批次可能已被合法赎回，重跑会重复发份额。
+卖单重置也可能重复入账。必须按完整链路证实缺失的副作用，再为具体订单编写带旧值守卫的原子修复 batch，
+同时维护批次、持仓、现金与账本；修复后重跑上面的两条对账查询，均应返回 0 行。
+没有经过逐单核实的通用 UPDATE 修复脚本不应进入运维流程。

@@ -149,8 +149,8 @@ describe("placePlanBuys", () => {
     const txs = await db.select().from(transactions).where(eq(transactions.type, "buy"));
     expect(txs).toHaveLength(3);
     expect(txs.map(t => t.amount).reduce((s, v) => s + v, 0)).toBe(-total);
-    // 取舍：批量下单拿不到订单 id，流水靠 note 里的期次对账
-    expect(txs.every(t => t.orderId === null)).toBe(true);
+    // 同批每条冻结关联自己的订单，撮合和退款才能核对净冻结金额。
+    expect(txs.map(t => t.orderId)).toEqual(os.map(o => o.id));
     expect(txs.every(t => t.note.includes("计划导入 2026-10-20"))).toBe(true);
 
     // 对账恒等式（cash.ts 的纪律）：account.cash === Σ transactions.amount
