@@ -1,6 +1,6 @@
 import type { Route } from "./+types/leaderboard";
 import type { LeaderboardEntry } from "~/domain/leaderboard";
-import { message, Space, Tabs, Tag, Tooltip, Typography } from "antd";
+import { Space, Tabs, Tag, Typography } from "antd";
 import { useState } from "react";
 import { Link, useNavigate } from "react-router";
 import { EmptyState } from "~/components/ui/EmptyState";
@@ -100,27 +100,7 @@ const MEDAL: Record<number, {
   },
 };
 
-/**
- * 点不进别人盘的原因。自己那行、以及已登录且对方已公开时返回 null。
- *  游客必须先拦下来：对方开没开都不能给链接，统一提示去登录，
- *  否则「有没有提示」本身就向未登录访客泄露了谁开了开关。
- */
-function portfolioHint(
-  entry: LeaderboardEntry,
-  meId: number | null,
-): string | null {
-  const isMe = meId !== null && entry.userId === meId;
-  if (isMe)
-    return null;
-  // 游客一律先拦，别让「对方是否公开」提前返回把登录提示吃掉
-  if (meId === null)
-    return "登录后可查看";
-  if (entry.portfolioPublic)
-    return null;
-  return "对方未公开组合";
-}
-
-/** 名字：能进就是链接，不能进就包 Tooltip。热区由整行负责，这里只渲染名字 */
+/** 用户名提供可聚焦的链接，整行点击也可进入同一组合。 */
 function BoardName({
   entry,
   meId,
@@ -129,14 +109,11 @@ function BoardName({
   meId: number | null;
 }) {
   const isMe = meId !== null && entry.userId === meId;
-  const hint = portfolioHint(entry, meId);
-  const href = hint === null && !isMe && meId !== null ? `/users/${entry.userId}` : null;
-  const name = href
-    ? <Link to={href} className="text-ink hover:text-primary" onClick={e => e.stopPropagation()}>{entry.username}</Link>
-    : entry.username;
   return (
     <>
-      {hint ? <Tooltip title={hint}>{name}</Tooltip> : name}
+      <Link to={`/users/${entry.userId}`} className="text-ink hover:text-primary" onClick={event => event.stopPropagation()}>
+        {entry.username}
+      </Link>
       {isMe && <Tag className="ml-1 md:ml-2">我</Tag>}
     </>
   );
@@ -190,11 +167,8 @@ function TopSpot({
   meId: number | null;
   metric: RankMetric;
   featured: boolean;
-  openPortfolio: (hint: string | null, href: string | null) => void;
+  openPortfolio: (userId: number) => void;
 }) {
-  const isMe = meId !== null && entry.userId === meId;
-  const hint = portfolioHint(entry, meId);
-  const href = hint === null && !isMe && meId !== null ? `/users/${entry.userId}` : null;
   const place = PLACE[entry.rank] ?? PLACE[3];
   const heroIsRate = metric === "rate";
   // 收益率榜的主角是选基收益率（null 的人已被 rankLeaderboard 排除，这里兜「—」）
@@ -205,10 +179,8 @@ function TopSpot({
 
   return (
     <div
-      onClick={() => openPortfolio(hint, href)}
-      className={`flex min-w-0 flex-col gap-3 rounded-2xl border-l-4 [border-left-style:solid] ${place.bar} ${place.wash} ${
-        href || hint ? "cursor-pointer" : ""
-      } ${
+      onClick={() => openPortfolio(entry.userId)}
+      className={`flex min-w-0 cursor-pointer flex-col gap-3 rounded-2xl border-l-4 [border-left-style:solid] ${place.bar} ${place.wash} ${
         featured
           ? "px-4 py-4 md:flex-row md:items-center md:gap-5 md:px-5 md:py-5"
           : "px-4 py-3.5"
@@ -270,7 +242,7 @@ function Podium({
   rest: LeaderboardEntry[];
   meId: number | null;
   metric: RankMetric;
-  openPortfolio: (hint: string | null, href: string | null) => void;
+  openPortfolio: (userId: number) => void;
 }) {
   if (leads.length === 0)
     return null;
@@ -358,16 +330,12 @@ function Podium({
             ? (e.investedPnlRate === null ? "—" : fmtRate(e.investedPnlRate))
             : signedYuan(e.totalPnlCents);
           const heroTone = pnlTone(heroIsRate ? (e.investedPnlRate ?? 0) : e.totalPnlCents);
-          const hint = portfolioHint(e, meId);
-          const href = hint === null && !isMe && meId !== null ? `/users/${e.userId}` : null;
 
           return (
             <article
               key={e.userId}
-              onClick={() => openPortfolio(hint, href)}
-              className={`relative flex w-full min-w-0 flex-col items-center rounded-2xl md:flex-1 ${
-                href || hint ? "cursor-pointer" : ""
-              } ${
+              onClick={() => openPortfolio(e.userId)}
+              className={`relative flex w-full min-w-0 cursor-pointer flex-col items-center rounded-2xl md:flex-1 ${
                 isGold ? "fp-podium-col--gold" : isMe ? "bg-primary-bg" : "bg-well"
               } ${order} ${mobileSpan}`}
             >
@@ -422,18 +390,14 @@ function LeaderRow({
   meId: number | null;
   /** 当前榜：决定哪边是主角。跟领奖台同一套规则，别两套 UI 各说各话 */
   metric: RankMetric;
-  openPortfolio: (hint: string | null, href: string | null) => void;
+  openPortfolio: (userId: number) => void;
 }) {
   const isMe = meId !== null && entry.userId === meId;
   const heroIsRate = metric === "rate";
-  const hint = portfolioHint(entry, meId);
-  const href = hint === null && meId !== null && entry.userId !== meId
-    ? `/users/${entry.userId}`
-    : null;
   return (
     <div
-      className={`flex items-center gap-3 border-b border-line px-4 py-3 last:border-b-0 md:px-6 [border-bottom-style:solid] transition-colors ${isMe ? "bg-primary/6" : "hover:bg-well"} ${href || hint ? "cursor-pointer" : ""}`}
-      onClick={() => openPortfolio(hint, href)}
+      className={`flex cursor-pointer items-center gap-3 border-b border-line px-4 py-3 last:border-b-0 md:px-6 [border-bottom-style:solid] transition-colors ${isMe ? "bg-primary/6" : "hover:bg-well"}`}
+      onClick={() => openPortfolio(entry.userId)}
     >
       <span className="w-7 shrink-0 font-num text-[13px] text-muted">
         {entry.rank}
@@ -476,7 +440,7 @@ function ListTape({
   entries: LeaderboardEntry[];
   meId: number | null;
   metric: RankMetric;
-  openPortfolio: (hint: string | null, href: string | null) => void;
+  openPortfolio: (userId: number) => void;
 }) {
   if (entries.length === 0)
     return null;
@@ -502,18 +466,13 @@ export default function Leaderboard({ loaderData }: Route.ComponentProps) {
   // 切分必须在 Tabs 外做——items.children 里写 IIFE 是为了躲 lint 的副作用。
   const rateBoard = splitPodium(lb.byRate);
   const pnlBoard = splitPodium(lb.byPnl);
-  const [messageApi, holder] = message.useMessage();
   const navigate = useNavigate();
-  function openPortfolio(hint: string | null, href: string | null) {
-    if (hint)
-      void messageApi.info(hint);
-    else if (href)
-      void navigate(href);
+  function openPortfolio(userId: number) {
+    void navigate(`/users/${userId}`);
   }
 
   return (
     <>
-      {holder}
       <Space direction="vertical" size="large" className="w-full">
         <div>
           <Title level={3} className="mb-1">
@@ -531,7 +490,7 @@ export default function Leaderboard({ loaderData }: Route.ComponentProps) {
             选基收益率 = 总收益 ÷ 累计买入金额（分母只算真投进基金的钱；
             同一笔钱买了再卖、卖了再买会重复计入，频繁交易会把这个比率压低）。
             榜单只公示收益数字，不公示任何人的资产与余额。
-            想看别人的持仓，登录后点开了「公开我的组合」的人即可进入。
+            点击榜上的用户名即可查看只读模拟组合。
           </Paragraph>
         </div>
 
