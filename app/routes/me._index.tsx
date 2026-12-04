@@ -3,17 +3,14 @@ import type { Route } from "./+types/me._index";
 import type { HoldingView } from "~/services/portfolio-service";
 import {
   Button,
-  Col,
-  Row,
   Space,
   Tag,
   Typography,
 } from "antd";
 import { useEffect, useMemo, useState } from "react";
-import { useFetcher, useRevalidator } from "react-router";
+import { useRevalidator } from "react-router";
 import { AssetOverviewCard } from "~/components/AssetOverviewCard";
 import { BuyDrawer } from "~/components/BuyDrawer";
-import { CheckinPanel } from "~/components/CheckinPanel";
 import { HoldingList, sharesAndNavNote } from "~/components/HoldingList";
 import { MeTabs } from "~/components/MeTabsPanels";
 import { EmptyState } from "~/components/ui/EmptyState";
@@ -25,7 +22,6 @@ import { TRADE_CUTOFF_HOUR } from "~/domain/config";
 import { pageMeta } from "~/domain/seo";
 import { isTradingDay, resolveConfirmDate, toBeijing } from "~/domain/trading-calendar";
 import { getAssetTimeline } from "~/services/asset-service";
-import { doCheckin, getCheckinStatus } from "~/services/checkin-service";
 import { getAppContext } from "~/services/context";
 import { requireUser } from "~/services/guard";
 import { getPendingBuyCents, getPortfolio } from "~/services/portfolio-service";
@@ -42,9 +38,8 @@ export async function loader({ request, context }: Route.LoaderArgs) {
 
   // 在途资金（pending 买单）单独一查：/me 总览卡把「申购中」并回持仓金额与总资产；
   // /master 与首页刻意不查（公开镜像保持纯市值口径，别多背查询）
-  const [portfolio, checkinStatus, timeline, pendingBuyCents] = await Promise.all([
+  const [portfolio, timeline, pendingBuyCents] = await Promise.all([
     getPortfolio(db, user.id),
-    getCheckinStatus(db, user.id),
     getAssetTimeline(db, user.id),
     getPendingBuyCents(db, user.id),
   ]);
@@ -62,18 +57,18 @@ export async function loader({ request, context }: Route.LoaderArgs) {
     confirmDate: resolveConfirmDate(now),
   };
 
-  return { user, portfolio, checkinStatus, timeline, pendingBuyCents, clock };
+  return { user, portfolio, timeline, pendingBuyCents, clock };
 }
 
 /**
  * 仅 ?tab= 变化（MeTabs 切 tab）时跳过 loader 重跑（CodeRabbit 复审指正）。
  *
- * 本页 loader 是 12+ 条 D1 查询（组合/签到/时间线/在途），tab 切换不改变
+ * 本页 loader 要查询组合、时间线和在途资金，tab 切换不改变
  * 任何数据，重跑纯属浪费——大陆慢链路下每次点 tab 都平白多一轮往返。
  * 其余一切导航（含 action 提交后的 revalidate，formMethod 非 GET）走默认。
  */
 export function shouldRevalidate({ currentUrl, nextUrl, formMethod, defaultShouldRevalidate }: ShouldRevalidateFunctionArgs) {
-  // 动作提交后的 revalidate 必须保留：签到/撤单等依赖它刷新数据
+  // 动作提交后的 revalidate 必须保留：撤单等依赖它刷新数据
   if (formMethod && formMethod !== "GET")
     return defaultShouldRevalidate;
   if (currentUrl.pathname !== nextUrl.pathname)
@@ -85,29 +80,10 @@ export function shouldRevalidate({ currentUrl, nextUrl, formMethod, defaultShoul
   return c.toString() !== n.toString();
 }
 
-/** 签到 action */
-export async function action({ request, context }: Route.ActionArgs) {
-  const { db } = getAppContext(context);
-  const user = await requireUser(request, db);
-
-  try {
-    const r = await doCheckin(db, user.id);
-    return {
-      ok: true,
-      message: `签到成功！连签第 ${r.streak} 天，领取 ${fmtYuan(r.reward)} 元`,
-    };
-  }
-  catch (err) {
-    return { error: err instanceof Error ? err.message : "签到失败" };
-  }
-}
-
 export default function MeIndex({ loaderData }: Route.ComponentProps) {
-  const { user, portfolio, checkinStatus, timeline, pendingBuyCents, clock } = loaderData;
+  const { user, portfolio, timeline, pendingBuyCents, clock } = loaderData;
   // summary 的合计市值供持仓卡标题用；其余总览数字全部交给 AssetOverviewCard
   const { summary, holdings } = portfolio;
-  // 签到 fetcher：桌面签到卡与窄屏签到井共用（CheckinPanel 双渲染），提交态由面板自己读
-  const fetcher = useFetcher<typeof action>();
   // 交易时钟跨边界刷新（CodeRabbit PR #80 指正）：clock 是 loader 服务端算的，
   // 页面开着跨过 15:00 / 午夜不会自己更新——「现在下单按哪天净值」会 stale，
   // 且 POST /me/trade 服务端按当下重算，展示与实际撮合口径分叉。
@@ -195,34 +171,17 @@ export default function MeIndex({ loaderData }: Route.ComponentProps) {
         </div>
       </div>
 
-      {/* 钱：总览（左 2/3）+ 签到（右 1/3）并排（liquid-glass spec §5.1）。
-          窄屏签到收成总览卡底一条井（CheckinPanel compact，.fp-mobile），
-          桌面独立卡（.fp-desktop）——双渲染同一 fetcher，无逻辑分叉。
-          总览卡是门面：挂 fp-glass-specular 高光（宪法 §2.3 白名单）。
-          pendingBuyCents 把申购中在途并回持仓金额与总资产（仅 /me） */}
-      <Row gutter={[16, 16]}>
-        <Col xs={24} md={16}>
-          <SectionCard className="animate-fade-up fp-glass-specular h-full">
-            <AssetOverviewCard
-              summary={portfolio.summary}
-              daily={timeline.daily}
-              latest={timeline.latest}
-              totalDepositedCents={timeline.totalDepositedCents}
-              investedCents={timeline.investedCents}
-              pendingBuyCents={pendingBuyCents}
-            />
-            <div className="fp-mobile">
-              <CheckinPanel status={checkinStatus} fetcher={fetcher} compact />
-            </div>
-          </SectionCard>
-        </Col>
-        {/* Col xs={0} 等价 display:none，与 .fp-desktop 双保险；md 起显示 */}
-        <Col xs={0} md={8} className="fp-desktop">
-          <SectionCard title="每日签到领本金" className="animate-fade-up animate-delay-[60ms] h-full">
-            <CheckinPanel status={checkinStatus} fetcher={fetcher} />
-          </SectionCard>
-        </Col>
-      </Row>
+      {/* 收到的签到奖励计入现金，申购中在途资金并回持仓金额与总资产。 */}
+      <SectionCard className="animate-fade-up fp-glass-specular">
+        <AssetOverviewCard
+          summary={portfolio.summary}
+          daily={timeline.daily}
+          latest={timeline.latest}
+          totalDepositedCents={timeline.totalDepositedCents}
+          investedCents={timeline.investedCents}
+          pendingBuyCents={pendingBuyCents}
+        />
+      </SectionCard>
 
       {/* 账：收益明细 / 交易记录 / 定投计划 tabs。
           2026-09-15 起排到持仓之前（原「钱→仓→账」，见 liquid-glass spec §5.1）。

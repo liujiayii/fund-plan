@@ -6,7 +6,7 @@ import { pageMeta } from "~/domain/seo";
 import { extractRegisterMeta, registerUser } from "~/services/auth";
 import { getAppContext } from "~/services/context";
 import { getCurrentUser } from "~/services/guard";
-import { createSession, sessionCookie } from "~/services/session";
+import { createLoginSession, sessionCookie } from "~/services/session";
 
 const { Title, Paragraph } = Typography;
 
@@ -41,7 +41,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     // 注册来源（IP/UA/国家/城市）随账号落库，事后排查用
     const user = await registerUser(db, env, username, password, extractRegisterMeta(request));
     // 注册即登录，省一步
-    const token = await createSession(db, user.id);
+    const token = await createLoginSession(db, user);
     return redirect("/me", {
       headers: { "Set-Cookie": sessionCookie(token) },
     });
@@ -65,7 +65,7 @@ export default function Register() {
         {" "}
         <strong>500 万元</strong>
         {" "}
-        模拟本金，每日签到还能继续领。
+        模拟本金，普通用户每日登录还能自动领取签到奖励。
         用真实基金数据练手，亏了不心疼。
       </Paragraph>
 

@@ -18,7 +18,7 @@ import {
 import { INITIAL_CASH_CENTS } from "~/domain/config";
 import { DEFAULT_REDEEM_TIERS } from "~/domain/redeem";
 import { registerUser } from "~/services/auth";
-import { doCheckin, getCheckinStatus } from "~/services/checkin-service";
+import { doCheckin } from "~/services/checkin-service";
 import {
   createDcaPlan,
   deleteDcaPlan,
@@ -337,31 +337,29 @@ describe("定投计划权限", () => {
 });
 
 describe("doCheckin 签到入金", () => {
-  it("首签得 100 元，余额与累计签到同步增加，记一条流水", async () => {
+  it("首签得 1 万元，余额与累计签到同步增加，记一条流水", async () => {
     const db = getDb(env.DB);
     const userId = await seedUser();
 
     const r = await doCheckin(db, userId, new Date("2026-08-24T02:00:00Z"));
-    expect(r.reward).toBe(10000);
-    expect(r.streak).toBe(1);
-    expect(r.balance).toBe(INITIAL_CASH_CENTS + 10000);
+    expect(r).toEqual({ reward: 1_000_000, streak: 1 });
 
     const acc = await db.query.account.findFirst({
       where: eq(account.userId, userId),
     });
-    expect(acc!.cash).toBe(INITIAL_CASH_CENTS + 10000);
-    expect(acc!.totalCheckin).toBe(10000);
+    expect(acc!.cash).toBe(INITIAL_CASH_CENTS + 1_000_000);
+    expect(acc!.totalCheckin).toBe(1_000_000);
 
     const txs = await db
       .select()
       .from(transactions)
       .where(eq(transactions.type, "checkin"));
     expect(txs).toHaveLength(1);
-    expect(txs[0].amount).toBe(10000);
-    expect(txs[0].balance).toBe(INITIAL_CASH_CENTS + 10000);
+    expect(txs[0].amount).toBe(1_000_000);
+    expect(txs[0].balance).toBe(INITIAL_CASH_CENTS + 1_000_000);
   });
 
-  it("同日重复签到抛错且余额不变", async () => {
+  it("同日重复签到跳过且余额不变", async () => {
     const db = getDb(env.DB);
     const userId = await seedUser();
     const t = new Date("2026-08-24T02:00:00Z");
@@ -371,7 +369,7 @@ describe("doCheckin 签到入金", () => {
       where: eq(account.userId, userId),
     });
 
-    await expect(doCheckin(db, userId, t)).rejects.toThrow(/已签到/);
+    expect(await doCheckin(db, userId, t)).toBeNull();
 
     const after = await db.query.account.findFirst({
       where: eq(account.userId, userId),
@@ -381,19 +379,17 @@ describe("doCheckin 签到入金", () => {
     expect(await db.select().from(checkin)).toHaveLength(1);
   });
 
-  it("连签第 2 天得 150 元", async () => {
+  it("连签第 2 天得 2 万元", async () => {
     const db = getDb(env.DB);
     const userId = await seedUser();
 
     await doCheckin(db, userId, new Date("2026-08-23T02:00:00Z"));
     const r = await doCheckin(db, userId, new Date("2026-08-24T02:00:00Z"));
 
-    expect(r.streak).toBe(2);
-    expect(r.reward).toBe(15000);
-    expect(r.balance).toBe(INITIAL_CASH_CENTS + 10000 + 15000);
+    expect(r).toEqual({ reward: 2_000_000, streak: 2 });
   });
 
-  it("连签 9 天触及 500 元封顶", async () => {
+  it("连签 10 天触及 10 万元封顶", async () => {
     const db = getDb(env.DB);
     const userId = await seedUser();
 
@@ -407,17 +403,17 @@ describe("doCheckin 签到入金", () => {
       "2026-08-07",
       "2026-08-08",
       "2026-08-09",
+      "2026-08-10",
     ];
     let last: Awaited<ReturnType<typeof doCheckin>> | null = null;
     for (const d of dates) {
       last = await doCheckin(db, userId, new Date(`${d}T02:00:00Z`));
     }
 
-    expect(last!.streak).toBe(9);
-    expect(last!.reward).toBe(50000);
+    expect(last).toEqual({ reward: 10_000_000, streak: 10 });
   });
 
-  it("断签后连签归零，奖励掉回 100 元", async () => {
+  it("断签后重新从第 1 天起算，奖励回到 1 万元", async () => {
     const db = getDb(env.DB);
     const userId = await seedUser();
 
@@ -426,45 +422,6 @@ describe("doCheckin 签到入金", () => {
     // 隔了 8/22、8/23 没签
     const r = await doCheckin(db, userId, new Date("2026-08-24T02:00:00Z"));
 
-    expect(r.streak).toBe(1);
-    expect(r.reward).toBe(10000);
-  });
-});
-
-describe("getCheckinStatus 签到状态", () => {
-  it("未签到时显示今天可领金额", async () => {
-    const db = getDb(env.DB);
-    const userId = await seedUser();
-
-    const s = await getCheckinStatus(db, userId, new Date("2026-08-24T02:00:00Z"));
-    expect(s.checkedToday).toBe(false);
-    expect(s.nextReward).toBe(10000); // 首签 100 元
-    expect(s.totalCheckin).toBe(0);
-  });
-
-  it("已签到时显示明天续签金额", async () => {
-    const db = getDb(env.DB);
-    const userId = await seedUser();
-    const t = new Date("2026-08-24T02:00:00Z");
-
-    await doCheckin(db, userId, t);
-    const s = await getCheckinStatus(db, userId, t);
-
-    expect(s.checkedToday).toBe(true);
-    expect(s.streak).toBe(1);
-    expect(s.nextReward).toBe(15000); // 明天连签第 2 天
-    expect(s.totalCheckin).toBe(10000);
-  });
-
-  it("断签状态下今天签到只能拿基础奖励", async () => {
-    const db = getDb(env.DB);
-    const userId = await seedUser();
-
-    await doCheckin(db, userId, new Date("2026-08-20T02:00:00Z"));
-    // 今天是 8/24，已断签
-    const s = await getCheckinStatus(db, userId, new Date("2026-08-24T02:00:00Z"));
-
-    expect(s.checkedToday).toBe(false);
-    expect(s.nextReward).toBe(10000); // 断签归零
+    expect(r).toEqual({ reward: 1_000_000, streak: 1 });
   });
 });

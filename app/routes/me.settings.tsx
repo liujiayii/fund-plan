@@ -17,7 +17,6 @@ import { SectionCard } from "~/components/ui/SectionCard";
 import { StatBig } from "~/components/ui/StatBig";
 import {
   account,
-  checkin,
   dcaPlan,
   holding,
   orders,
@@ -84,14 +83,13 @@ export async function action({ request, context }: Route.ActionArgs) {
         return { error: "账户不存在" };
 
       // 清空该用户的交易痕迹，现金恢复初始本金。
-      // 注意 totalCheckin 一并归零，否则「累计签到」与流水对不上账。
+      // 清零本盘累计签到入金，保留账号的签到记录，避免同日重置后重复领款。
       await db.batch([
         db.delete(shareLot).where(eq(shareLot.userId, user.id)),
         db.delete(holding).where(eq(holding.userId, user.id)),
         db.delete(orders).where(eq(orders.userId, user.id)),
         db.delete(dcaPlan).where(eq(dcaPlan.userId, user.id)),
         db.delete(transactions).where(eq(transactions.userId, user.id)),
-        db.delete(checkin).where(eq(checkin.userId, user.id)),
         db
           .update(account)
           .set({ cash: acc.initialCash, totalCheckin: 0 })
@@ -193,7 +191,7 @@ export default function MeSettings({ loaderData }: Route.ComponentProps) {
                 将
                 <Text strong>清空</Text>
                 你的全部持仓、份额批次、订单、定投计划、
-                资金流水与签到记录，现金恢复为初始本金
+                资金流水，现金恢复为初始本金，签到进度保留
                 {" "}
                 <Text strong>
                   {fmtYuan(acc.initialCash)}
