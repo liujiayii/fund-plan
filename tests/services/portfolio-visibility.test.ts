@@ -2,11 +2,12 @@ import { env } from "cloudflare:test";
 import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { getDb } from "~/db/client";
-import { account, session, transactions, user } from "~/db/schema";
+import { account, checkin, session, transactions, user } from "~/db/schema";
+import { INITIAL_CASH_CENTS } from "~/domain/config";
 import { action as settingsAction } from "~/routes/me.settings";
 import { loader as publicLoader } from "~/routes/users.$id";
 import { registerUser } from "~/services/auth";
-import { createSession, sessionCookie } from "~/services/session";
+import { createSession, readSession, sessionCookie } from "~/services/session";
 import { CloudflareContext } from "../../workers/app";
 
 async function resetTables() {
@@ -71,6 +72,31 @@ describe("/users/:id loader", () => {
 });
 
 describe("设置页", () => {
+  it("重置模拟盘后保留签到进度，同一天再次访问不补发奖励", async () => {
+    const db = getDb(env.DB);
+    const alice = await registerUser(db, env, "alice", "hunter2");
+    const token = await createSession(db, alice.id);
+
+    const result = await settingsAction({
+      request: authed(token, "https://x.dev/me/settings", {
+        method: "POST",
+        body: new URLSearchParams({ intent: "reset" }),
+      }),
+      context: fakeContext(),
+    } as never);
+    expect(result).toMatchObject({ ok: true });
+    expect(await db.select().from(checkin).where(eq(checkin.userId, alice.id))).toHaveLength(1);
+
+    await readSession(db, token);
+    expect(await db.query.account.findFirst({ where: eq(account.userId, alice.id) })).toMatchObject({
+      cash: INITIAL_CASH_CENTS,
+      totalCheckin: 0,
+    });
+    expect(await db.select().from(transactions).where(eq(transactions.userId, alice.id))).toMatchObject([
+      { type: "init", amount: INITIAL_CASH_CENTS, balance: INITIAL_CASH_CENTS },
+    ]);
+  });
+
   it("拒绝旧的关闭组合公开请求", async () => {
     const db = getDb(env.DB);
     const alice = await registerUser(db, env, "alice", "hunter2");

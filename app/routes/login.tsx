@@ -6,7 +6,7 @@ import { pageMeta } from "~/domain/seo";
 import { loginUser } from "~/services/auth";
 import { getAppContext } from "~/services/context";
 import { getCurrentUser } from "~/services/guard";
-import { createSession, sessionCookie } from "~/services/session";
+import { createLoginSession, sessionCookie } from "~/services/session";
 
 const { Title, Paragraph } = Typography;
 
@@ -44,7 +44,7 @@ export async function action({ request, context }: Route.ActionArgs) {
     return { error: "用户名或密码不正确" };
   }
 
-  const token = await createSession(db, user.id);
+  const token = await createLoginSession(db, user);
   // 只允许跳回站内路径，防开放重定向
   const safeTo = redirectTo.startsWith("/") ? redirectTo : "/me";
   return redirect(safeTo, {
@@ -67,7 +67,7 @@ export default function Login() {
     // 分屏壳（AuthShell）自己管定位与宽度，路由侧只出表单内容
     <AuthShell>
       <Title level={3}>登录</Title>
-      <Paragraph type="secondary">登录后即可管理自己的模拟盘、定投与签到。</Paragraph>
+      <Paragraph type="secondary">登录后即可管理模拟盘与定投，普通用户每日首次登录自动领取模拟本金。</Paragraph>
 
       {actionData?.error && (
         <Alert

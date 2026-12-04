@@ -3,6 +3,7 @@ import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, it } from "vitest";
 import { getDb } from "~/db/client";
 import { account, fund, fundNav, orders, session, transactions, user } from "~/db/schema";
+import { CHECKIN_BASE_CENTS } from "~/domain/config";
 import { DEFAULT_REDEEM_TIERS } from "~/domain/redeem";
 import { action } from "~/routes/me.trade";
 import { registerUser } from "~/services/auth";
@@ -140,10 +141,10 @@ describe("POST /me/trade 买入", () => {
     expect(os).toHaveLength(1);
     expect(os[0].status).toBe("pending");
     expect(os[0].fundCode).toBe("000001");
-    // 买入立即冻结现金：100 元 = 10000 分
+    // 首次会话先发签到奖励，再冻结买入的 100 元。
     const cashAfter = (await db.query.account.findFirst({
       where: eq(account.userId, userId),
     }))!.cash;
-    expect(cashBefore - cashAfter).toBe(10000);
+    expect(cashAfter).toBe(cashBefore + CHECKIN_BASE_CENTS - 10_000);
   });
 });

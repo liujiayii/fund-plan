@@ -8,41 +8,41 @@ import {
 } from "~/domain/checkin";
 
 /**
- * 每日签到领本金：基础 100 元，每多连签一天 +50 元，封顶 500 元，断签归零。
+ * 每日登录领本金：1 万元起，连签每天递增 1 万元，最高 10 万元。
  */
 describe("checkin 签到连签奖励", () => {
-  it("常量符合设计文档：100 / 50 / 500 元", () => {
-    expect(CHECKIN_BASE_CENTS).toBe(10000);
-    expect(CHECKIN_STEP_CENTS).toBe(5000);
-    expect(CHECKIN_MAX_CENTS).toBe(50000);
+  it("基础、递增与封顶金额分别为 1 万、1 万、10 万元", () => {
+    expect(CHECKIN_BASE_CENTS).toBe(1_000_000);
+    expect(CHECKIN_STEP_CENTS).toBe(1_000_000);
+    expect(CHECKIN_MAX_CENTS).toBe(10_000_000);
   });
 
   describe("calcCheckinReward 奖励金额", () => {
-    it("第 1 天：100 元", () => {
-      expect(calcCheckinReward(1)).toBe(10000);
+    it("第 1 天获得 1 万元", () => {
+      expect(calcCheckinReward(1)).toBe(1_000_000);
     });
 
-    it("第 2 天：150 元（递增 50）", () => {
-      expect(calcCheckinReward(2)).toBe(15000);
+    it("第 2 天获得 2 万元", () => {
+      expect(calcCheckinReward(2)).toBe(2_000_000);
     });
 
-    it("第 3 天：200 元", () => {
-      expect(calcCheckinReward(3)).toBe(20000);
+    it("第 3 天获得 3 万元", () => {
+      expect(calcCheckinReward(3)).toBe(3_000_000);
     });
 
-    it("第 9 天：正好触及 500 元封顶", () => {
-      // 100 + 8×50 = 500
-      expect(calcCheckinReward(9)).toBe(50000);
+    it("第 10 天正好触及 10 万元封顶", () => {
+      expect(calcCheckinReward(9)).toBe(9_000_000);
+      expect(calcCheckinReward(10)).toBe(10_000_000);
     });
 
-    it("第 10 天及以后：恒定 500 元封顶", () => {
-      expect(calcCheckinReward(10)).toBe(50000);
-      expect(calcCheckinReward(100)).toBe(50000);
+    it("第 11 天及以后保持 10 万元", () => {
+      expect(calcCheckinReward(11)).toBe(10_000_000);
+      expect(calcCheckinReward(100)).toBe(10_000_000);
     });
 
     it("streak 非正数时按第 1 天处理", () => {
-      expect(calcCheckinReward(0)).toBe(10000);
-      expect(calcCheckinReward(-5)).toBe(10000);
+      expect(calcCheckinReward(0)).toBe(1_000_000);
+      expect(calcCheckinReward(-5)).toBe(1_000_000);
     });
   });
 
@@ -79,7 +79,7 @@ describe("checkin 签到连签奖励", () => {
   });
 
   describe("连签场景串联", () => {
-    it("连签 9 天的奖励序列递增到封顶", () => {
+    it("连签 10 天的奖励序列递增到封顶", () => {
       const rewards: number[] = [];
       let streak = 0;
       let last: string | null = null;
@@ -93,6 +93,7 @@ describe("checkin 签到连签奖励", () => {
         "2026-08-07",
         "2026-08-08",
         "2026-08-09",
+        "2026-08-10",
       ];
       for (const d of dates) {
         streak = calcStreak(last, streak, d);
@@ -100,23 +101,24 @@ describe("checkin 签到连签奖励", () => {
         last = d;
       }
       expect(rewards).toEqual([
-        10000,
-        15000,
-        20000,
-        25000,
-        30000,
-        35000,
-        40000,
-        45000,
-        50000,
+        1_000_000,
+        2_000_000,
+        3_000_000,
+        4_000_000,
+        5_000_000,
+        6_000_000,
+        7_000_000,
+        8_000_000,
+        9_000_000,
+        10_000_000,
       ]);
     });
 
-    it("断签后奖励掉回 100 元", () => {
+    it("断签后奖励回到 1 万元", () => {
       // 连签 5 天后断了，再签只能拿基础奖励
       const streak = calcStreak("2026-08-05", 5, "2026-08-10");
       expect(streak).toBe(1);
-      expect(calcCheckinReward(streak)).toBe(10000);
+      expect(calcCheckinReward(streak)).toBe(1_000_000);
     });
   });
 });

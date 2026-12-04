@@ -25,9 +25,9 @@ describe("脚手架冒烟测试", () => {
     expect(INITIAL_CASH_CENTS).toBe(500_000_000);
   });
 
-  it("签到基础奖励 100 元、封顶 500 元", () => {
-    expect(CHECKIN_BASE_CENTS).toBe(10_000);
-    expect(CHECKIN_MAX_CENTS).toBe(50_000);
+  it("签到基础奖励 1 万元、封顶 10 万元", () => {
+    expect(CHECKIN_BASE_CENTS).toBe(1_000_000);
+    expect(CHECKIN_MAX_CENTS).toBe(10_000_000);
   });
 
   it("T+1 切分时点为北京时间 15:00", () => {

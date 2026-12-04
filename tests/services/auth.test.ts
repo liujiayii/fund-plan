@@ -1,9 +1,10 @@
 import { env } from "cloudflare:test";
 import { eq } from "drizzle-orm";
-import { beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { getDb } from "~/db/client";
-import { account, session, transactions, user } from "~/db/schema";
+import { account, checkin, session, transactions, user } from "~/db/schema";
 import { INITIAL_CASH_CENTS } from "~/domain/config";
+import { action as loginAction } from "~/routes/login";
 import {
   hashPassword,
   loginUser,
@@ -17,6 +18,7 @@ import {
   readSession,
   sessionCookie,
 } from "~/services/session";
+import { CloudflareContext } from "../../workers/app";
 
 /**
  * 认证与会话。用真实 D1 跑，验证注册的副作用（建账户、发本金、记流水）
@@ -33,6 +35,78 @@ async function resetTables() {
 }
 
 beforeEach(resetTables);
+afterEach(() => vi.useRealTimers());
+
+describe("登录自动签到", () => {
+  it("密码校验通过后，登录跳转前即入账", async () => {
+    const db = getDb(env.DB);
+    const { id } = await registerUser(db, env, "alice", "hunter2");
+    const context = {
+      get: (key: unknown) => key === CloudflareContext ? { env } : undefined,
+    };
+    const login = (password: string) => loginAction({
+      request: new Request("https://x.dev/login", {
+        method: "POST",
+        body: new URLSearchParams({ username: "alice", password }),
+      }),
+      context,
+      params: {},
+    } as never);
+
+    expect(await login("wrong-password")).toMatchObject({ error: "用户名或密码不正确" });
+    expect(await db.select().from(checkin)).toHaveLength(0);
+
+    expect(await login("hunter2")).toMatchObject({ status: 302 });
+    expect(await db.query.account.findFirst({ where: eq(account.userId, id) })).toMatchObject({
+      cash: INITIAL_CASH_CENTS + 1_000_000,
+      totalCheckin: 1_000_000,
+    });
+  });
+
+  it("同一天的并发会话只入账一次，原会话跨北京时间零点后继续连签", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-08-24T15:59:00Z"));
+    const db = getDb(env.DB);
+    const { id } = await registerUser(db, env, "alice", "hunter2");
+    const firstToken = await createSession(db, id);
+    const secondToken = await createSession(db, id);
+
+    await Promise.all([readSession(db, firstToken), readSession(db, secondToken)]);
+    expect(await db.select().from(checkin).where(eq(checkin.userId, id))).toMatchObject([
+      { checkinDate: "2026-08-24", streak: 1, reward: 1_000_000 },
+    ]);
+
+    vi.setSystemTime(new Date("2026-08-24T16:01:00Z"));
+    await readSession(db, firstToken);
+    await readSession(db, secondToken);
+
+    expect(await db.select().from(checkin).where(eq(checkin.userId, id)).orderBy(checkin.checkinDate)).toMatchObject([
+      { checkinDate: "2026-08-24", streak: 1, reward: 1_000_000 },
+      { checkinDate: "2026-08-25", streak: 2, reward: 2_000_000 },
+    ]);
+    expect(await db.query.account.findFirst({ where: eq(account.userId, id) })).toMatchObject({
+      cash: INITIAL_CASH_CENTS + 3_000_000,
+      totalCheckin: 3_000_000,
+    });
+    expect(await db.select().from(transactions).where(eq(transactions.type, "checkin")).orderBy(transactions.id)).toMatchObject([
+      { userId: id, amount: 1_000_000, balance: INITIAL_CASH_CENTS + 1_000_000 },
+      { userId: id, amount: 2_000_000, balance: INITIAL_CASH_CENTS + 3_000_000 },
+    ]);
+  });
+
+  it("管理员的有效会话不发奖励", async () => {
+    const db = getDb(env.DB);
+    const { id } = await registerUser(db, env, env.ADMIN_USERNAME, "hunter2");
+    const token = await createSession(db, id);
+
+    expect(await readSession(db, token)).toMatchObject({ role: "admin" });
+    expect(await db.select().from(checkin)).toHaveLength(0);
+    expect(await db.query.account.findFirst({ where: eq(account.userId, id) })).toMatchObject({
+      cash: INITIAL_CASH_CENTS,
+      totalCheckin: 0,
+    });
+  });
+});
 
 describe("PBKDF2 密码哈希", () => {
   it("同一密码配不同盐得到不同哈希", async () => {

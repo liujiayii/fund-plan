@@ -1,6 +1,8 @@
 import type { Db } from "~/db/client";
-import { eq, lt } from "drizzle-orm";
-import { session, user } from "~/db/schema";
+import { eq, lt, sql } from "drizzle-orm";
+import { checkin, session, user } from "~/db/schema";
+import { toBeijing } from "~/domain/trading-calendar";
+import { doCheckin } from "./checkin-service";
 
 /**
  * 会话管理。token 存在 httpOnly cookie 里，服务端用 session 表校验。
@@ -26,6 +28,24 @@ export async function createSession(db: Db, userId: number): Promise<string> {
   return token;
 }
 
+/** 显式登录和注册后自动登录都在跳转前尝试发放奖励。 */
+export async function createLoginSession(db: Db, identity: { id: number; role: "admin" | "user" }): Promise<string> {
+  const token = await createSession(db, identity.id);
+  if (identity.role === "user")
+    await tryDailyCheckin(db, identity.id, new Date());
+  return token;
+}
+
+/** 签到写入失败时保留有效会话，下次访问会重新尝试。 */
+async function tryDailyCheckin(db: Db, userId: number, now: Date): Promise<void> {
+  try {
+    await doCheckin(db, userId, now);
+  }
+  catch (err) {
+    console.error(`[checkin] 用户 ${userId} 自动签到失败: ${String(err)}`);
+  }
+}
+
 /**
  * 读取会话对应的用户。
  * 过期或不存在都返回 null；顺手把过期记录删掉，避免表无限增长。
@@ -37,6 +57,8 @@ export async function readSession(
   if (!token)
     return null;
 
+  const now = new Date();
+  const today = toBeijing(now).format("YYYY-MM-DD");
   const rows = await db
     .select({
       userId: session.userId,
@@ -44,6 +66,10 @@ export async function readSession(
       username: user.username,
       role: user.role,
       lastActiveAt: user.lastActiveAt,
+      needsCheckin: sql<number>`CASE WHEN ${user.role} = 'user' THEN NOT EXISTS (
+        SELECT 1 FROM ${checkin}
+        WHERE ${checkin.userId} = ${user.id} AND ${checkin.checkinDate} = ${today}
+      ) ELSE 0 END`,
     })
     .from(session)
     .innerJoin(user, eq(session.userId, user.id))
@@ -54,21 +80,25 @@ export async function readSession(
   if (!row)
     return null;
 
-  const now = Date.now();
+  const nowMs = now.getTime();
   // 过期：清理并视为未登录——过期会话不算活跃，别刷 last_active_at
-  if (row.expiresAt <= now) {
+  if (row.expiresAt <= nowMs) {
     await db.delete(session).where(eq(session.token, token));
     return null;
   }
 
   // 从没记过、或距上次落盘已超过节流窗口，才写一次。
   // 窗口内多一次 SELECT 零成本（原查询加一列），UPDATE 最多 5 分钟一次。
-  if (row.lastActiveAt === null || now - row.lastActiveAt > LAST_ACTIVE_THROTTLE_MS) {
+  if (row.lastActiveAt === null || nowMs - row.lastActiveAt > LAST_ACTIVE_THROTTLE_MS) {
     await db
       .update(user)
-      .set({ lastActiveAt: now })
+      .set({ lastActiveAt: nowMs })
       .where(eq(user.id, row.userId));
   }
+
+  // 保留会话的用户跨日首次访问也算签到，独立于活跃时间的五分钟节流。
+  if (row.needsCheckin)
+    await tryDailyCheckin(db, row.userId, now);
 
   return { userId: row.userId, username: row.username, role: row.role };
 }
