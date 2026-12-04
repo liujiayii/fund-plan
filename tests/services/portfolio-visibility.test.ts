@@ -6,7 +6,6 @@ import { account, session, transactions, user } from "~/db/schema";
 import { action as settingsAction } from "~/routes/me.settings";
 import { loader as publicLoader } from "~/routes/users.$id";
 import { registerUser } from "~/services/auth";
-import { canViewPublicPortfolio } from "~/services/portfolio-visibility";
 import { createSession, sessionCookie } from "~/services/session";
 import { CloudflareContext } from "../../workers/app";
 
@@ -35,140 +34,55 @@ function authed(token: string, url: string, init?: RequestInit): Request {
   return new Request(url, { ...init, headers });
 }
 
-async function openPublic(userId: number) {
-  const db = getDb(env.DB);
-  await db.update(user).set({ portfolioPublic: 1 }).where(eq(user.id, userId));
-}
-
-describe("canViewPublicPortfolio 单向公开", () => {
-  it("对方开着就放行，自己开不开无所谓", async () => {
-    const db = getDb(env.DB);
-    const alice = await registerUser(db, env, "alice", "hunter2");
-    const bob = await registerUser(db, env, "bob", "hunter2");
-    // 双方都关着：进不去
-    expect((await canViewPublicPortfolio(db, alice.id, bob.id)).ok).toBe(false);
-
-    // 只开对方：自己没开也能看
-    await openPublic(bob.id);
-    expect((await canViewPublicPortfolio(db, alice.id, bob.id)).ok).toBe(true);
-
-    // 自己再开：仍然能看，开关不互相牵制
-    await openPublic(alice.id);
-    expect((await canViewPublicPortfolio(db, alice.id, bob.id)).ok).toBe(true);
-  });
-
-  it("自己看自己拒绝，目标不存在 404", async () => {
-    const db = getDb(env.DB);
-    const alice = await registerUser(db, env, "alice", "hunter2");
-    const self = await canViewPublicPortfolio(db, alice.id, alice.id);
-    expect(self.ok).toBe(false);
-    if (!self.ok)
-      expect(self.status).toBe(403);
-
-    const missing = await canViewPublicPortfolio(db, alice.id, 99999);
-    expect(missing.ok).toBe(false);
-    if (!missing.ok)
-      expect(missing.status).toBe(404);
-  });
-});
-
 describe("/users/:id loader", () => {
-  it("未登录重定向登录页", async () => {
+  it("游客可查看曾关闭公开的用户组合", async () => {
     const db = getDb(env.DB);
     const bob = await registerUser(db, env, "bob", "hunter2");
-    const req = new Request(`https://x.dev/users/${bob.id}`);
-    try {
-      await publicLoader({
-        request: req,
-        params: { id: String(bob.id) },
-        context: fakeContext(),
-      } as never);
-      expect.unreachable("应该重定向");
-    }
-    catch (thrown) {
-      expect(thrown).toBeInstanceOf(Response);
-      expect((thrown as Response).status).toBe(302);
-      expect((thrown as Response).headers.get("Location")).toContain("/login");
-    }
-  });
+    await db.update(user).set({ portfolioPublic: 0 }).where(eq(user.id, bob.id));
 
-  it("对方未公开时 403，对方公开时返回详情（看的人自己没开也行）", async () => {
-    const db = getDb(env.DB);
-    const alice = await registerUser(db, env, "alice", "hunter2");
-    const bob = await registerUser(db, env, "bob", "hunter2");
-    const token = await createSession(db, alice.id);
-
-    try {
-      await publicLoader({
-        request: authed(token, `https://x.dev/users/${bob.id}`),
-        params: { id: String(bob.id) },
-        context: fakeContext(),
-      } as never);
-      expect.unreachable("应该 403");
-    }
-    catch (thrown) {
-      expect(thrown).toBeInstanceOf(Response);
-      expect((thrown as Response).status).toBe(403);
-    }
-
-    await openPublic(bob.id);
     const data = await publicLoader({
-      request: authed(token, `https://x.dev/users/${bob.id}`),
+      request: new Request(`https://x.dev/users/${bob.id}`),
       params: { id: String(bob.id) },
       context: fakeContext(),
     } as never);
     expect(data.detail.user.username).toBe("bob");
   });
 
-  it("不存在的 id 是 404，与自己开没开无关", async () => {
+  it("登录后也可查看自己的公开组合", async () => {
     const db = getDb(env.DB);
     const alice = await registerUser(db, env, "alice", "hunter2");
-    const missing = await canViewPublicPortfolio(db, alice.id, 99999);
-    expect(missing.ok).toBe(false);
-    if (!missing.ok)
-      expect(missing.status).toBe(404);
-  });
-
-  it("自己关着开关，访问已公开用户也放行", async () => {
-    const db = getDb(env.DB);
-    const alice = await registerUser(db, env, "alice", "hunter2");
-    const bob = await registerUser(db, env, "bob", "hunter2");
-    await openPublic(bob.id);
     const token = await createSession(db, alice.id);
+
     const data = await publicLoader({
-      request: authed(token, `https://x.dev/users/${bob.id}`),
-      params: { id: String(bob.id) },
+      request: authed(token, `https://x.dev/users/${alice.id}`),
+      params: { id: String(alice.id) },
       context: fakeContext(),
     } as never);
-    expect(data.detail.user.username).toBe("bob");
+    expect(data.detail.user.username).toBe("alice");
+  });
+
+  it.each(["99999", "abc"])("游客访问不存在或无效的用户 ID %s 返回 404", async (id) => {
+    await expect(publicLoader({
+      request: new Request(`https://x.dev/users/${id}`),
+      params: { id },
+      context: fakeContext(),
+    } as never)).rejects.toMatchObject({ status: 404 });
   });
 });
 
-describe("设置页公开开关", () => {
-  it("写入 0/1，其它值当成关闭", async () => {
+describe("设置页", () => {
+  it("拒绝旧的关闭组合公开请求", async () => {
     const db = getDb(env.DB);
     const alice = await registerUser(db, env, "alice", "hunter2");
     const token = await createSession(db, alice.id);
 
-    const on = await settingsAction({
+    const result = await settingsAction({
       request: authed(token, "https://x.dev/me/settings", {
         method: "POST",
-        body: new URLSearchParams({ intent: "setPortfolioPublic", portfolioPublic: "1" }),
+        body: new URLSearchParams({ intent: "setPortfolioPublic", portfolioPublic: "0" }),
       }),
       context: fakeContext(),
     } as never);
-    expect(on).toMatchObject({ ok: true });
-    const row = await db.query.user.findFirst({ where: eq(user.id, alice.id) });
-    expect(row?.portfolioPublic).toBe(1);
-
-    await settingsAction({
-      request: authed(token, "https://x.dev/me/settings", {
-        method: "POST",
-        body: new URLSearchParams({ intent: "setPortfolioPublic", portfolioPublic: "yes" }),
-      }),
-      context: fakeContext(),
-    } as never);
-    const closed = await db.query.user.findFirst({ where: eq(user.id, alice.id) });
-    expect(closed?.portfolioPublic).toBe(0);
+    expect(result).toEqual({ error: "未知操作" });
   });
 });
